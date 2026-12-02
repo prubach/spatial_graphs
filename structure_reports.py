@@ -115,6 +115,20 @@ def _atomic_write(path, data):
             os.unlink(tmp)
 
 
+def _prune_old_reports(location, keep_digests):
+    """Delete report files (JSON/PDF) whose digest is not in keep_digests."""
+    keep = set(keep_digests)
+    for fname in os.listdir(location):
+        if fname in ('latest.json', '.lock'):
+            continue
+        m = re.match(r'^([0-9a-f]{64})\.', fname)
+        if m and m.group(1) not in keep:
+            try:
+                os.remove(os.path.join(location, fname))
+            except OSError:
+                pass
+
+
 def _subgraph_knot_summary(analyses):
     """Count subgraphs containing each type, without counting duplicate loops twice."""
     counts = Counter()
@@ -291,15 +305,25 @@ def _pdf_bytes(report):
     return buffer.getvalue()
 
 
-def _write_report(location, report):
+def _write_report(location, report, generate_pdf=True):
+    try:
+        with open(os.path.join(location, 'latest.json'), encoding='utf-8') as f:
+            prev_digest = json.load(f).get('digest')
+    except (FileNotFoundError, json.JSONDecodeError):
+        prev_digest = None
     report['generated_at'] = datetime.now(timezone.utc).isoformat()
     json_bytes = json.dumps(report, indent=2, ensure_ascii=True, allow_nan=False).encode('utf-8')
-    pdf_bytes = _pdf_bytes(report)
     digest = hashlib.sha256(json_bytes).hexdigest()
     _atomic_write(os.path.join(location, digest + '.json'), json_bytes)
-    _atomic_write(os.path.join(location, f'{digest}.v{PDF_VERSION}.pdf'), pdf_bytes)
+    if generate_pdf:
+        _atomic_write(os.path.join(location, f'{digest}.v{PDF_VERSION}.pdf'), _pdf_bytes(report))
     _atomic_write(os.path.join(location, 'latest.json'),
-                  json.dumps({'version': VERSION, 'digest': digest, 'pdf_version': PDF_VERSION}).encode())
+                  json.dumps({'version': VERSION, 'digest': digest,
+                              'pdf_version': PDF_VERSION if generate_pdf else None}).encode())
+    keep = {digest}
+    if prev_digest:
+        keep.add(prev_digest)
+    _prune_old_reports(location, keep)
 
 
 def _migrate_sections(report):
@@ -318,7 +342,7 @@ def _migrate_sections(report):
     return changed
 
 
-def _update_section(graph, positions, params, key, update):
+def _update_section(graph, positions, params, key, update, generate_pdf=True):
     if key not in SECTIONS:
         raise ValueError(f'Unknown report section: {key}')
     location = report_location(graph, positions, params)
@@ -343,20 +367,20 @@ def _update_section(graph, positions, params, key, update):
             from theta_classification import KNOTTED_THETA_SEARCH_VERSION
             section['search_version'] = KNOTTED_THETA_SEARCH_VERSION
         report['sections'][key] = {'title': title, 'limitations': limits, **section}
-        _write_report(location, report)
+        _write_report(location, report, generate_pdf=generate_pdf)
 
-def publish_section(graph, positions, params, key, section):
+def publish_section(graph, positions, params, key, section, generate_pdf=True):
     """Atomically publish a JSON/PDF pair, merging previously completed sections."""
-    _update_section(graph, positions, params, key, lambda _: section)
+    _update_section(graph, positions, params, key, lambda _: section, generate_pdf=generate_pdf)
 
 
-def publish_failure(graph, positions, params, key, error):
+def publish_failure(graph, positions, params, key, error, generate_pdf=True):
     """Keep earlier results when a later attempt fails, while recording the failure."""
     def merge(old):
         if old.get('status') in ('complete', 'partial'):
             return {**old, 'latest_error': str(error)}
         return {'status': 'failed', 'error': str(error)}
-    _update_section(graph, positions, params, key, merge)
+    _update_section(graph, positions, params, key, merge, generate_pdf=generate_pdf)
 
 
 def _result_key(data):
@@ -377,7 +401,7 @@ def _family_status(entries, warnings=()):
             for view in ('original', 'simplified')) for entry in entries) else 'partial')
 
 
-def publish_found(graph, positions, params, key, subgraphs):
+def publish_found(graph, positions, params, key, subgraphs, generate_pdf=True):
     """Merge a family search with earlier results and their analyses."""
     found = [{'index': i + 1, 'graph': graph_data(sub),
               'analysis': {'original': {'status': 'not_precomputed'},
@@ -416,10 +440,10 @@ def publish_found(graph, positions, params, key, subgraphs):
             if retained:
                 section['retained_complete_search'] = True
         return section
-    _update_section(graph, positions, params, key, merge)
+    _update_section(graph, positions, params, key, merge, generate_pdf=generate_pdf)
 
 
-def update_found_batch(graph, positions, params, key, updates):
+def update_found_batch(graph, positions, params, key, updates, generate_pdf=True):
     """Merge analyses into matching results under the report lock."""
     updates = [(_result_key(graph_data(subgraph)), view, detail, classification)
                for subgraph, view, detail, classification in updates]
@@ -449,7 +473,7 @@ def update_found_batch(graph, positions, params, key, updates):
             warnings = () if section.get('retained_complete_search') else section.get('search_warnings', ())
             section['status'] = _family_status(section['results'], warnings)
         return section
-    _update_section(graph, positions, params, key, merge)
+    _update_section(graph, positions, params, key, merge, generate_pdf=generate_pdf)
 
 
 def update_found(graph, positions, params, key, subgraph, view=None, detail=None, classification=None):

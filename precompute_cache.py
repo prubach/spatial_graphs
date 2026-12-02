@@ -136,7 +136,7 @@ def run(ids, methods, subgraphs, jobs, source="simplified"):
 
         def publish(pdbid, method, section):
             graph, positions, params = _context(pdbid, source)
-            reports.publish_section(graph, positions, params, method, section)
+            reports.publish_section(graph, positions, params, method, section, generate_pdf=False)
             _log(f'{pdbid} {source}: report updated ({method})')
 
         while pending:
@@ -149,7 +149,7 @@ def run(ids, methods, subgraphs, jobs, source="simplified"):
                     except Exception as e:
                         failures.append(f'{pdbid} {source} knotted loops: {e}')
                         graph, positions, params = _context(pdbid, source)
-                        reports.publish_failure(graph, positions, params, 'knotted_loops', e)
+                        reports.publish_failure(graph, positions, params, 'knotted_loops', e, generate_pdf=False)
                     else:
                         publish(pdbid, 'knotted_loops', section)
                     if 'theta' in methods:
@@ -161,7 +161,7 @@ def run(ids, methods, subgraphs, jobs, source="simplified"):
                     except Exception as e:
                         failures.append(f'{pdbid} {source} {method}: {e}')
                         graph, positions, params = _context(pdbid, source)
-                        reports.publish_failure(graph, positions, params, method, e)
+                        reports.publish_failure(graph, positions, params, method, e, generate_pdf=False)
                         continue
                     for warning in getattr(found, 'warnings', ()):
                         failures.append(f'{pdbid} {source} {method}: {warning}')
@@ -169,7 +169,7 @@ def run(ids, methods, subgraphs, jobs, source="simplified"):
                         if 'theta_classification_error' in sub.graph:
                             failures.append(f"{pdbid} {source} theta #{idx + 1}: {sub.graph['theta_classification_error']}")
                     graph, positions, params = _context(pdbid, source)
-                    reports.publish_found(graph, positions, params, method, found)
+                    reports.publish_found(graph, positions, params, method, found, generate_pdf=False)
                     _log(f'{pdbid} {source}: report updated ({method})')
                     sections[pdbid, method] = {'found': found, 'updates': [],
                                                 'remaining': 2 * len(found) if subgraphs else 0}
@@ -191,8 +191,17 @@ def run(ids, methods, subgraphs, jobs, source="simplified"):
                     state['remaining'] -= 1
                     if len(state['updates']) >= REPORT_CHECKPOINT_SIZE or not state['remaining']:
                         graph, positions, params = _context(pdbid, source)
-                        reports.update_found_batch(graph, positions, params, method, state['updates'])
+                        reports.update_found_batch(graph, positions, params, method, state['updates'],
+                                                   generate_pdf=False)
                         state['updates'].clear()
+
+        for pdbid in available:
+            try:
+                graph, positions, params = _context(pdbid, source)
+                if reports.refresh_pdf(graph, positions, params):
+                    _log(f'{pdbid} {source}: final PDF generated')
+            except Exception as e:
+                failures.append(f'{pdbid} {source} PDF generation: {e}')
     if failures:
         raise RuntimeError('Precomputation failed:\n' + '\n'.join(failures))
 
