@@ -1,8 +1,11 @@
 """Precompute graph analyses and JSON/PDF reports for structures and chains.
 
 For simplified and Topoly/Internal inputs available in data/ this computes, as the app does,
-the whole-graph knotted loops, the four obstruction families (k33, k5, k33knot, k5knot) and for
-each obstruction the knotted loops within it (original and simplified) and its HOMFLY knot type.
+the whole-graph knotted loops, the obstruction families (k33, k5, k33knot, k5knot, k5contracted,
+theta) and for each obstruction the knotted loops within it (original and simplified).  For
+non-theta families the HOMFLY knot type of the full subgraph is also computed.  For knotted theta
+curves the within-subgraph search classifies the three constituent cycles by HOMFLY — this is the
+same analysis the app runs in the background after a theta search.
 Results already in the cache are reused, so the script can be interrupted and restarted.
 
 Usage: python precompute_cache.py [PDBID[CHAIN] ...] [--source simplified|topoly|both] [--methods k33 k5 k5contracted theta ...] [--no-subgraphs] [-j JOBS]
@@ -101,15 +104,17 @@ def subgraph_task(pdbid, method, idx, sub, simplified, source="simplified"):
     p = dict(params, subgraph_index=idx, simplified=simplified,
              simplify_method=SIMPLIFY_METHOD if simplified else None)
     loops = _validated_loops(shown, node_pos_3d, dict(p, within=method))
-    knot, probability = cached_subgraph_homfly(shown, node_pos_3d, tries=500,
-                                              params=dict(p, view="multi", obstruction_finder=method))
-    if knot is None:
-        raise RuntimeError('Subgraph HOMFLY failed or was inconclusive')
-    return {'status': 'complete', 'graph': reports.graph_data(shown),
-            'knotted_loops': [reports.loop_data(loop, shown) for loop in loops],
-            'homfly': {'knot': knot, 'probability': probability},
-            'contraction_disagreements': shown.graph.get('contraction_disagreements'),
-            'contraction_disagreement_pairs': shown.graph.get('contraction_disagreement_pairs')}
+    result = {'status': 'complete', 'graph': reports.graph_data(shown),
+              'knotted_loops': [reports.loop_data(loop, shown) for loop in loops],
+              'contraction_disagreements': shown.graph.get('contraction_disagreements'),
+              'contraction_disagreement_pairs': shown.graph.get('contraction_disagreement_pairs')}
+    if method != 'theta':
+        knot, probability = cached_subgraph_homfly(shown, node_pos_3d, tries=500,
+                                                   params=dict(p, view="multi", obstruction_finder=method))
+        if knot is None:
+            raise RuntimeError('Subgraph HOMFLY failed or was inconclusive')
+        result['homfly'] = {'knot': knot, 'probability': probability}
+    return result
 
 
 def whole_graph_task(pdbid, source="simplified"):
