@@ -389,10 +389,16 @@ def _topoly_arcs(graph, node_pos_3d=None):
 
 
 def _normalize_name(name):
-    m = re.match(r'^([+-]?)([tT]\d+[a-z]?_\d+)$', str(name).strip())
-    if not m:
-        return None, None
-    return m.group(2).upper(), (m.group(1) or None)
+    s = str(name).strip()
+    # Prime theta curve, with optional .N variant suffix (e.g. T3_1, T4_1.1, +T5_2)
+    m = re.match(r'^([+-]?)([tT]\d+[a-z]?_\d+(?:\.\d+)?)$', s)
+    if m:
+        return m.group(2).upper(), (m.group(1) or None)
+    # Composite theta curve (connected sum or arc-sum, e.g. T0_1#+3_1, +T3_1#_3+T3_1)
+    if re.match(r'^[+-]?[tT]\d', s):
+        sign = s[0] if s[0] in '+-' else None
+        return (s[1:] if sign else s).upper(), sign
+    return None, None
 
 
 def _classify_topoly(arcs):

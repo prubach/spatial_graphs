@@ -647,6 +647,23 @@ def create_app(G=None, title="Graph Planarity Visualization", pdbid="", is_topol
         sources=subgraphs[idx].graph.get('sources')
         text=f"{name} {idx+1} of {n}"
         if method=="theta":
+            tc=subgraphs[idx].graph.get('theta_classification')
+            tc_err=subgraphs[idx].graph.get('theta_classification_error')
+            kc=subgraphs[idx].graph.get('knotted_constituent')
+            evidence=[]
+            if tc is not None:
+                yname=tc.get('name')
+                chirality=tc.get('chirality') or ''
+                if yname and yname!='T0_1':
+                    evidence.append(f"Yamada {chirality}{yname}")
+                elif yname is None:
+                    evidence.append("unlisted Yamada")
+            elif tc_err:
+                evidence.append("Yamada classification error")
+            if kc:
+                evidence.append(f"constituent {kc['knot']}")
+            if evidence:
+                text+=" — "+", ".join(evidence)
             if state.get('search_warnings'):
                 text+=" (search incomplete; see Find message)"
         if sources:
