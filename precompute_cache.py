@@ -85,7 +85,7 @@ def find_task(pdbid, method, source="simplified"):
     if method == "k5contracted":
         kwargs = dict(node_pos_3d=node_pos_3d)
     if method == "theta":
-        subs = find_knotted_thetas(G, node_pos_3d, params)
+        subs = find_knotted_thetas(G, node_pos_3d, params, dual=True)
     elif method == "k5":
         subs = find_k5_minors(G, raise_on_timeout=True)
     elif method == "k5knot":

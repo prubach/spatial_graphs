@@ -74,7 +74,7 @@ def graph_data(graph):
         edges.append(item)
     result = {'nodes': nodes, 'edges': edges}
     for key in ('kind', 'sources', 'contraction', 'contraction_disagreements', 'contraction_disagreement_pairs',
-                'theta_classification', 'theta_classification_error', 'knotted_yamada'):
+                'theta_classification', 'theta_classification_error', 'knotted_yamada', 'knotpy_classification'):
         if key in graph.graph:
             result[key] = graph.graph[key]
     if 'knotted_constituent' in graph.graph:
@@ -245,6 +245,8 @@ def _pdf_bytes(report):
         elif key == 'theta':
             classifications = Counter()
             witnesses = Counter()
+            raw_topoly = Counter()
+            knotpy_poly_count = 0
             for entry in results:
                 graph = entry['graph']
                 if 'knotted_constituent' in graph:
@@ -254,13 +256,31 @@ def _pdf_bytes(report):
                 elif 'theta_classification' not in graph:
                     label = 'not classified'
                 else:
-                    classification = graph['theta_classification']
-                    name = classification.get('name') or 'unlisted'
-                    label = (classification.get('chirality') or '') + name
+                    tc = graph['theta_classification']
+                    tc_name = tc.get('name')
+                    if tc_name:
+                        label = (tc.get('chirality') or '') + tc_name
+                    else:
+                        raw = tc.get('raw')
+                        if raw and raw not in ('', 'TMC', 'TooManyCrossings'):
+                            raw_topoly[raw] += 1
+                        kpy = graph.get('knotpy_classification')
+                        if kpy and kpy.get('name'):
+                            label = f"knotpy: {(kpy.get('chirality') or '')}{kpy['name']}"
+                        elif kpy and kpy.get('polynomial'):
+                            knotpy_poly_count += 1
+                            label = 'unlisted (knotpy poly)'
+                        else:
+                            label = 'unlisted'
                 classifications[label] += 1
             if classifications:
                 body.append(paragraph('Theta classifications:', ', '.join(
                     f'{label}: {count}' for label, count in sorted(classifications.items()))))
+            if raw_topoly:
+                body.append(paragraph('Unlisted topoly results:', ', '.join(
+                    f'{raw}: {count}' for raw, count in sorted(raw_topoly.items()))))
+            if knotpy_poly_count:
+                body.append(paragraph('Unlisted with knotpy polynomial recorded:', str(knotpy_poly_count)))
             if witnesses:
                 body.append(paragraph('Knotted constituent types:', ', '.join(
                     f'{label}: {count}' for label, count in sorted(witnesses.items()))))

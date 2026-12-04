@@ -649,6 +649,7 @@ def create_app(G=None, title="Graph Planarity Visualization", pdbid="", is_topol
         if method=="theta":
             tc=subgraphs[idx].graph.get('theta_classification')
             tc_err=subgraphs[idx].graph.get('theta_classification_error')
+            kpy=subgraphs[idx].graph.get('knotpy_classification')
             kc=subgraphs[idx].graph.get('knotted_constituent')
             evidence=[]
             if tc is not None:
@@ -656,8 +657,26 @@ def create_app(G=None, title="Graph Planarity Visualization", pdbid="", is_topol
                 chirality=tc.get('chirality') or ''
                 if yname and yname!='T0_1':
                     evidence.append(f"Yamada {chirality}{yname}")
+                    if kpy:
+                        kpy_name=kpy.get('name')
+                        kpy_chir=kpy.get('chirality') or ''
+                        if kpy_name and kpy_name!='T0_1':
+                            if kpy_name==yname and kpy_chir==chirality:
+                                evidence.append("knotpy agrees")
+                            else:
+                                evidence.append(f"knotpy: {kpy_chir}{kpy_name}")
+                        elif kpy.get('polynomial'):
+                            evidence.append("knotpy inconclusive")
                 elif yname is None:
-                    evidence.append("unlisted Yamada")
+                    raw=tc.get('raw')
+                    evidence.append(f"topoly: {raw}" if raw and raw not in ('TMC','TooManyCrossings','')
+                                    else "unlisted Yamada")
+                    if kpy:
+                        kpy_name=kpy.get('name')
+                        if kpy_name and kpy_name!='T0_1':
+                            evidence.append(f"knotpy: {(kpy.get('chirality') or '')}{kpy_name}")
+                        elif kpy.get('polynomial'):
+                            evidence.append("knotpy poly computed")
             elif tc_err:
                 evidence.append("Yamada classification error")
             if kc:

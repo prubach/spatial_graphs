@@ -54,7 +54,8 @@ def _save_knotted_results(path, found, idx, warnings, examined):
     def _ser(theta):
         d = {'nodes': [idx[n] for n in theta],
              'edges': [[idx[u], idx[v]] for u, v in theta.edges()]}
-        for attr in ('theta_classification', 'theta_classification_error', 'knotted_yamada'):
+        for attr in ('theta_classification', 'theta_classification_error', 'knotted_yamada',
+                     'knotpy_classification'):
             val = theta.graph.get(attr)
             if val is not None:
                 d[attr] = val
@@ -91,7 +92,8 @@ def _load_knotted_results(path, graph, nodes):
             theta.add_edges_from((nodes[u], nodes[v]) for u, v in edge_ids)
             if not is_theta_graph(theta) or any(not graph.has_edge(u, v) for u, v in theta.edges()):
                 raise ValueError("invalid theta in results cache")
-            for attr in ('theta_classification', 'theta_classification_error', 'knotted_yamada'):
+            for attr in ('theta_classification', 'theta_classification_error', 'knotted_yamada',
+                         'knotpy_classification'):
                 if attr in entry:
                     theta.graph[attr] = entry[attr]
             kc = entry.get('knotted_constituent')
@@ -107,7 +109,7 @@ def _load_knotted_results(path, graph, nodes):
 
 def find_knotted_thetas(graph, positions=None, params=None, *, result_limit=MAX_KNOTTED_THETAS,
                         candidate_limit=MAX_THETA_CANDIDATES, cycle_limit=MAX_THETA_CYCLES,
-                        time_limit=THETA_SEARCH_SECONDS):
+                        time_limit=THETA_SEARCH_SECONDS, dual=False):
     """Search cycle-plus-path theta subdivisions, prioritizing cached knotted cycles.
 
     A nontrivial Yamada label or a knotted constituent cycle is evidence of knotting.
@@ -132,6 +134,22 @@ def find_knotted_thetas(graph, positions=None, params=None, *, result_limit=MAX_
     _results_path = _knotted_results_cache_path(_labels, _edges_key, result_limit, candidate_limit, cycle_limit)
     _cached = _load_knotted_results(_results_path, graph, _nodes_ord)
     if _cached is not None:
+        if dual:
+            _updated = False
+            for _theta in _cached:
+                if 'knotpy_classification' not in _theta.graph:
+                    try:
+                        _kpy = cached_theta_classification(_theta, positions, method='knotpy')
+                        _theta.graph['knotpy_classification'] = _kpy
+                        _updated = True
+                    except Exception as _e:
+                        log.warning("knotpy dual post-process failed: %s", _e)
+            if _updated:
+                try:
+                    _save_knotted_results(_results_path, _cached, _idx,
+                                          list(_cached.warnings), _cached.examined)
+                except Exception as _e:
+                    log.warning("Failed to update knotted theta results cache: %s", _e)
         return _cached
     cached = ga._read_json(ga._knot_cache_path(graph, positions, 500, params=params))
     seeds, cached_cycles = [], {}
@@ -246,6 +264,18 @@ def find_knotted_thetas(graph, positions=None, params=None, *, result_limit=MAX_
                 except Exception as e:
                     theta.graph['theta_classification_error'] = str(e)
                     name = None
+                    classification = None
+                # Run knotpy for inconclusive topoly results, or in dual mode for comparison
+                if dual or (name is None and not theta.graph.get('theta_classification_error')):
+                    try:
+                        kpy = cached_theta_classification(theta, positions, method='knotpy')
+                        theta.graph['knotpy_classification'] = kpy
+                        if name is None:
+                            kpy_name = kpy.get('name')
+                            if kpy_name and kpy_name != 'T0_1':
+                                name = kpy_name
+                    except Exception as e:
+                        log.warning("knotpy classification failed: %s", e)
                 witness = cycle
                 if not knot and (not name or name == 'T0_1') and time.monotonic() < deadline:
                     for constituent in nx.simple_cycles(theta):
@@ -260,7 +290,12 @@ def find_knotted_thetas(graph, positions=None, params=None, *, result_limit=MAX_
                 if knot:
                     theta.graph['knotted_constituent'] = {'nodes': list(witness), 'knot': knot}
                 if name and name != 'T0_1':
-                    theta.graph['knotted_yamada'] = dict(classification)
+                    tc = theta.graph.get('theta_classification')
+                    kc = theta.graph.get('knotpy_classification')
+                    _src = (tc if tc and tc.get('name') and tc['name'] != 'T0_1'
+                            else kc if kc and kc.get('name') and kc['name'] != 'T0_1' else None)
+                    if _src:
+                        theta.graph['knotted_yamada'] = dict(_src)
                 if name is None:
                     unknown += 1
                 if knot or (name and name != 'T0_1'):
@@ -481,8 +516,9 @@ def _classify_topoly(arcs):
                     hide_rare=False)
     if isinstance(res, dict):
         res = max(res, key=res.get) if res else ''
+    raw = str(res) if res else None
     name, chirality = _normalize_name(res)
-    return {'method': 'topoly', 'name': name, 'chirality': chirality, 'polynomial': None}
+    return {'method': 'topoly', 'name': name, 'chirality': chirality, 'polynomial': None, 'raw': raw}
 
 
 def _import_knotpy():
