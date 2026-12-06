@@ -243,49 +243,64 @@ def _pdf_bytes(report):
                 body.append(paragraph('Knot types:', ', '.join(
                     f'{label}: {count}' for label, count in sorted(labels.items()))))
         elif key == 'theta':
-            classifications = Counter()
-            witnesses = Counter()
-            raw_topoly = Counter()
-            knotpy_poly_count = 0
-            for entry in results:
-                graph = entry['graph']
-                if 'knotted_constituent' in graph:
-                    witnesses[graph['knotted_constituent']['knot']] += 1
-                if 'theta_classification_error' in graph:
-                    label = 'classification failed'
-                elif 'theta_classification' not in graph:
-                    label = 'not classified'
-                else:
-                    tc = graph['theta_classification']
-                    tc_name = tc.get('name')
-                    if tc_name:
-                        label = (tc.get('chirality') or '') + tc_name
-                    else:
-                        raw = tc.get('raw')
-                        if raw and raw not in ('', 'TMC', 'TooManyCrossings'):
-                            raw_topoly[raw] += 1
-                        kpy = graph.get('knotpy_classification')
-                        if kpy and kpy.get('name'):
-                            label = f"knotpy: {(kpy.get('chirality') or '')}{kpy['name']}"
-                        elif kpy and kpy.get('polynomial'):
-                            knotpy_poly_count += 1
-                            label = 'unlisted (knotpy poly)'
-                        else:
-                            label = 'unlisted'
-                classifications[label] += 1
-            if classifications:
-                body.append(paragraph('Theta classifications:', ', '.join(
-                    f'{label}: {count}' for label, count in sorted(classifications.items()))))
-            if raw_topoly:
-                body.append(paragraph('Unlisted topoly results:', ', '.join(
-                    f'{raw}: {count}' for raw, count in sorted(raw_topoly.items()))))
-            if knotpy_poly_count:
-                body.append(paragraph('Unlisted with knotpy polynomial recorded:', str(knotpy_poly_count)))
-            if witnesses:
-                body.append(paragraph('Knotted constituent types:', ', '.join(
-                    f'{label}: {count}' for label, count in sorted(witnesses.items()))))
             if section.get('candidates_examined') is not None:
                 body.append(paragraph('Candidates examined:', str(section['candidates_examined'])))
+            cell_style = ParagraphStyle('ThetaCell', parent=body_style, fontSize=8, leading=10,
+                                        spaceAfter=0)
+            hdr_style = ParagraphStyle('ThetaHdr', parent=cell_style, fontName='Helvetica-Bold')
+            COL_W = [30, 150, 225, 135]
+            type_counts = {}
+            for entry in results:
+                g = entry['graph']
+                if 'theta_classification_error' in g:
+                    err = str(g['theta_classification_error'])
+                    tc_text = f'error: {err[:80]}{"…" if len(err) > 80 else ""}'
+                elif 'theta_classification' not in g:
+                    tc_text = 'not classified'
+                else:
+                    tc = g['theta_classification']
+                    tc_name = tc.get('name')
+                    if tc_name:
+                        tc_text = f"{tc.get('chirality') or ''}{tc_name}"
+                    else:
+                        raw = tc.get('raw') or ''
+                        tc_text = f'unlisted: {raw}' if raw else 'unlisted'
+                kpy = g.get('knotpy_classification')
+                if kpy is None:
+                    kpy_text = '—'
+                elif kpy.get('name'):
+                    kpy_text = f"{kpy.get('chirality') or ''}{kpy['name']}"
+                elif kpy.get('polynomial'):
+                    poly = kpy['polynomial']
+                    kpy_text = poly if len(poly) <= 100 else poly[:97] + '…'
+                else:
+                    kpy_text = '—'
+                kc = g.get('knotted_constituent')
+                kc_text = kc['knot'] if kc else '—'
+                key_tuple = (tc_text, kpy_text, kc_text)
+                type_counts[key_tuple] = type_counts.get(key_tuple, 0) + 1
+            if type_counts:
+                tbl_rows = [[Paragraph(h, hdr_style)
+                             for h in ('Count', 'Topoly', 'knotpy', 'Constituent')]]
+                for (tc_text, kpy_text, kc_text), count in sorted(
+                        type_counts.items(), key=lambda x: (-x[1], x[0])):
+                    tbl_rows.append([Paragraph(str(count), cell_style),
+                                     Paragraph(escape(tc_text), cell_style),
+                                     Paragraph(escape(kpy_text), cell_style),
+                                     Paragraph(escape(kc_text), cell_style)])
+                tbl = Table(tbl_rows, colWidths=COL_W, hAlign='LEFT', repeatRows=1)
+                tbl.setStyle(TableStyle([
+                    ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#dde6f0')),
+                    ('ROWBACKGROUNDS', (0, 1), (-1, -1),
+                     [colors.HexColor('#f7fafc'), colors.HexColor('#eef3f8')]),
+                    ('GRID', (0, 0), (-1, -1), 0.3, colors.HexColor('#b0bec5')),
+                    ('VALIGN', (0, 0), (-1, -1), 'TOP'),
+                    ('LEFTPADDING', (0, 0), (-1, -1), 4),
+                    ('RIGHTPADDING', (0, 0), (-1, -1), 4),
+                    ('TOPPADDING', (0, 0), (-1, -1), 2),
+                    ('BOTTOMPADDING', (0, 0), (-1, -1), 2),
+                ]))
+                body.append(tbl)
         if key != 'knotted_loops' and results:
             for view in ('original', 'simplified'):
                 statuses = Counter(entry.get('analysis', {}).get(view, {}).get('status', 'not_precomputed')

@@ -352,7 +352,7 @@ def find_knotted_thetas(graph, positions=None, params=None, *, result_limit=MAX_
         warnings.append(f"{unproven} theta candidate(s) have a trivial Yamada label, which does not prove they are unknotted")
     if invalid_cache:
         warnings.append(f"{invalid_cache} invalid cached loop record(s) were ignored")
-    if not reason:
+    if found or not reason:
         try:
             _save_knotted_results(_results_path, found, _idx, warnings, examined)
         except Exception as e:
