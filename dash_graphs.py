@@ -245,15 +245,15 @@ def create_app(G=None, title="Graph Planarity Visualization", pdbid="", is_topol
         ],style=ROW),
         ],style=ROW),
         html.Div([
-        html.Button("< Prev",id="prev-btn",n_clicks=0,style=BTN),
-        html.Button("Next >",id="next-btn",n_clicks=0,style=BTN),
-        html.Span(id="subgraph-info",style={"fontSize":"12px","color":"#37474f"}),
-        ],style=ROW),
-        html.Div([
         html.Button("< Prev type",id="prev-type-btn",n_clicks=0,style=BTN),
         html.Button("Next type >",id="next-type-btn",n_clicks=0,style=BTN),
         html.Span(id="theta-type-info",style={"fontSize":"12px","color":"#37474f"}),
         ],id="theta-type-nav-row",style={"display":"none"}),
+        html.Div([
+        html.Button("< Prev",id="prev-btn",n_clicks=0,style=BTN),
+        html.Button("Next >",id="next-btn",n_clicks=0,style=BTN),
+        html.Span(id="subgraph-info",style={"fontSize":"12px","color":"#37474f"}),
+        ],style=ROW),
         html.Div([
         html.Div([
             html.Button("Knot within",id="within-btn",n_clicks=0,style=BTN_PRIMARY),
@@ -472,9 +472,20 @@ def create_app(G=None, title="Graph Planarity Visualization", pdbid="", is_topol
     Input("prev-btn","n_clicks"),Input("next-btn","n_clicks"),
     State("subgraph-index","data"),prevent_initial_call=True)
     def navigate(prev_clicks,next_clicks,idx):
-        n=len(state['multi_subgraphs'])
+        subgraphs=state['multi_subgraphs']
+        n=len(subgraphs)
         if n==0:
             return 0
+        idx=(idx or 0)%n
+        if state.get('obs_method')=='theta':
+            current_type=_theta_type_key(subgraphs[idx])
+            type_indices=[i for i,s in enumerate(subgraphs) if _theta_type_key(s)==current_type]
+            if len(type_indices)>1:
+                pos=type_indices.index(idx) if idx in type_indices else 0
+                if ctx.triggered_id=="next-btn":
+                    return type_indices[(pos+1)%len(type_indices)]
+                return type_indices[(pos-1)%len(type_indices)]
+            return idx
         if ctx.triggered_id=="next-btn":
             return (idx+1)%n
         return (idx-1)%n
@@ -536,8 +547,7 @@ def create_app(G=None, title="Graph Planarity Visualization", pdbid="", is_topol
         current_type=_theta_type_key(subgraphs[idx])
         type_keys=[t for t,_ in groups]
         pos=type_keys.index(current_type) if current_type in type_keys else 0
-        count=sum(1 for s in subgraphs if _theta_type_key(s)==current_type)
-        text=f"type {current_type} ({pos+1} of {len(groups)}, {count} instance{'s' if count!=1 else ''})"
+        text=f"type {current_type} ({pos+1} of {len(groups)})"
         return ROW,text
 
     def wirtinger_block(nodes, graph=None):
@@ -712,7 +722,17 @@ def create_app(G=None, title="Graph Planarity Visualization", pdbid="", is_topol
             return f"No {name} found."
         idx=(idx or 0)%n
         sources=subgraphs[idx].graph.get('sources')
-        text=f"{name} {idx+1} of {n}"
+        if method=="theta":
+            groups=_theta_type_groups(subgraphs)
+            if len(groups)>1:
+                current_type=_theta_type_key(subgraphs[idx])
+                type_indices=[i for i,s in enumerate(subgraphs) if _theta_type_key(s)==current_type]
+                pos_in_type=(type_indices.index(idx)+1) if idx in type_indices else 1
+                text=f"instance {pos_in_type} of {len(type_indices)}"
+            else:
+                text=f"{name} {idx+1} of {n}"
+        else:
+            text=f"{name} {idx+1} of {n}"
         if method=="theta":
             tc=subgraphs[idx].graph.get('theta_classification')
             tc_err=subgraphs[idx].graph.get('theta_classification_error')
@@ -760,9 +780,16 @@ def create_app(G=None, title="Graph Planarity Visualization", pdbid="", is_topol
                    if count else "; contraction can change knot types; check Knot within for comparison")
         return text
 
-    @app.callback(Output("prev-btn","children"),Output("next-btn","children"),Input("graph-version","data"))
-    def update_nav_labels(_version):
-        name=FAMILY_LABELS.get(state.get('obs_method'))
+    @app.callback(Output("prev-btn","children"),Output("next-btn","children"),
+    Input("graph-version","data"),Input("subgraph-index","data"))
+    def update_nav_labels(_version,idx):
+        method=state.get('obs_method')
+        name=FAMILY_LABELS.get(method)
+        if method=='theta':
+            subgraphs=state.get('multi_subgraphs') or []
+            if subgraphs and len(_theta_type_groups(subgraphs))>1:
+                t=_theta_type_key(subgraphs[(idx or 0)%len(subgraphs)])
+                return f"< Prev {t}",f"Next {t} >"
         return (f"< Prev {name}",f"Next {name} >") if name else ("< Prev","Next >")
 
     @app.callback(Output("graph-version","data",allow_duplicate=True),Output("subgraph-index","data",allow_duplicate=True),
