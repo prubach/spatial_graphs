@@ -3,12 +3,15 @@
 import fcntl
 import hashlib
 import json
+import logging
 import os
 import re
 import tempfile
 from collections import Counter
 from datetime import datetime, timezone
 from xml.sax.saxutils import escape
+
+log = logging.getLogger(__name__)
 
 import graph_algorithms as ga
 from graph_data import TopolyReduce
@@ -54,11 +57,11 @@ def graph_identity(graph, positions, params):
     return hashlib.sha256(raw).hexdigest()
 
 
-def graph_data(graph):
+def graph_data(graph, include_coords=True):
     nodes = []
     for n, data in graph.nodes(data=True):
         item = {'id': str(n)}
-        if data.get('coords') is not None:
+        if include_coords and data.get('coords') is not None:
             item['coords'] = [float(c) for c in data['coords']]
         if 'branch_set' in data:
             item['branch_set'] = [str(x) for x in data['branch_set']]
@@ -419,8 +422,9 @@ def publish_failure(graph, positions, params, key, error, generate_pdf=True):
 
 
 def _result_key(data):
-    """Match the same embedded subgraph independent of node/edge iteration order."""
-    nodes = sorted(json.dumps(node, sort_keys=True) for node in data['nodes'])
+    """Match the same embedded subgraph independent of node/edge iteration order or coords."""
+    nodes = sorted(json.dumps({k: v for k, v in node.items() if k != 'coords'}, sort_keys=True)
+                   for node in data['nodes'])
     edges = []
     for edge in data['edges']:
         edge = dict(edge)
@@ -429,16 +433,17 @@ def _result_key(data):
     return json.dumps([data.get('kind'), nodes, sorted(edges)], sort_keys=True)
 
 
-def _family_status(entries, warnings=()):
+def _family_status(entries, warnings=(), ignore_analysis=False):
     return ('complete' if not warnings and all(
         'theta_classification_error' not in entry['graph'] and
-        all(entry.get('analysis', {}).get(view, {}).get('status') == 'complete'
-            for view in ('original', 'simplified')) for entry in entries) else 'partial')
+        (ignore_analysis or all(entry.get('analysis', {}).get(view, {}).get('status') == 'complete'
+            for view in ('original', 'simplified'))) for entry in entries) else 'partial')
 
 
 def publish_found(graph, positions, params, key, subgraphs, generate_pdf=True):
     """Merge a family search with earlier results and their analyses."""
-    found = [{'index': i + 1, 'graph': graph_data(sub),
+    is_theta = key == 'theta'
+    found = [{'index': i + 1, 'graph': graph_data(sub, include_coords=not is_theta),
               'analysis': {'original': {'status': 'not_precomputed'},
                            'simplified': {'status': 'not_precomputed'}}}
              for i, sub in enumerate(subgraphs)]
@@ -462,10 +467,10 @@ def publish_found(graph, positions, params, key, subgraphs, generate_pdf=True):
                       'theta_classification_error' not in entry['graph'] and
                       'theta_classification_error' in prior['graph']):
                     entry['graph']['theta_classification_error'] = prior['graph']['theta_classification_error']
-        entries.extend(entry for key, entry in previous.items() if key not in matched)
+        entries.extend(entry for rk, entry in previous.items() if rk not in matched)
         for i, entry in enumerate(entries):
             entry['index'] = i + 1
-        section = {'status': _family_status(entries, () if retained else warnings), 'results': entries}
+        section = {'status': _family_status(entries, () if retained else warnings, ignore_analysis=is_theta), 'results': entries}
         if key == 'theta':
             from theta_classification import KNOTTED_THETA_SEARCH_VERSION
             section['search_version'] = KNOTTED_THETA_SEARCH_VERSION
@@ -564,7 +569,9 @@ def _read_report(graph, positions, params):
     with open(os.path.join(location, manifest['digest'] + '.json'), 'rb') as f:
         raw = f.read()
     if hashlib.sha256(raw).hexdigest() != manifest['digest']:
-        raise ValueError('Report JSON does not match its manifest')
+        log.warning("Report file %s is corrupted (digest mismatch); treating as unavailable",
+                    os.path.join(location, manifest['digest'] + '.json'))
+        return None
     report = json.loads(raw)
     if report['version'] != VERSION or report['graph_identity'] != graph_identity(graph, positions, params):
         raise ValueError('Report does not match the loaded graph')

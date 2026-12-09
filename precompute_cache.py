@@ -124,6 +124,7 @@ def whole_graph_task(pdbid, source="simplified"):
 
 def run(ids, methods, subgraphs, jobs, source="simplified"):
     failures = []
+    warnings = []
     available = []
     for pdbid in ids:
         try:
@@ -169,7 +170,8 @@ def run(ids, methods, subgraphs, jobs, source="simplified"):
                         reports.publish_failure(graph, positions, params, method, e, generate_pdf=False)
                         continue
                     for warning in getattr(found, 'warnings', ()):
-                        failures.append(f'{pdbid} {source} {method}: {warning}')
+                        _log(f'{pdbid} {source} {method} warning: {warning}')
+                        warnings.append(f'{pdbid} {source} {method}: {warning}')
                     for idx, sub in enumerate(found):
                         if 'theta_classification_error' in sub.graph:
                             failures.append(f"{pdbid} {source} theta #{idx + 1}: {sub.graph['theta_classification_error']}")
@@ -177,8 +179,8 @@ def run(ids, methods, subgraphs, jobs, source="simplified"):
                     reports.publish_found(graph, positions, params, method, found, generate_pdf=False)
                     _log(f'{pdbid} {source}: report updated ({method})')
                     sections[pdbid, method] = {'found': found, 'updates': [],
-                                                'remaining': 2 * len(found) if subgraphs else 0}
-                    if subgraphs:
+                                                'remaining': 2 * len(found) if subgraphs and method != 'theta' else 0}
+                    if subgraphs and method != 'theta':
                         for idx, sub in enumerate(found):
                             for simplified in (False, True):
                                 task = ex.submit(subgraph_task, pdbid, method, idx, sub, simplified, source)
@@ -207,6 +209,8 @@ def run(ids, methods, subgraphs, jobs, source="simplified"):
                     _log(f'{pdbid} {source}: final PDF generated')
             except Exception as e:
                 failures.append(f'{pdbid} {source} PDF generation: {e}')
+    if warnings:
+        _log('Warnings:\n' + '\n'.join(warnings))
     if failures:
         raise RuntimeError('Precomputation failed:\n' + '\n'.join(failures))
 

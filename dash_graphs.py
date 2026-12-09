@@ -250,6 +250,11 @@ def create_app(G=None, title="Graph Planarity Visualization", pdbid="", is_topol
         html.Span(id="subgraph-info",style={"fontSize":"12px","color":"#37474f"}),
         ],style=ROW),
         html.Div([
+        html.Button("< Prev type",id="prev-type-btn",n_clicks=0,style=BTN),
+        html.Button("Next type >",id="next-type-btn",n_clicks=0,style=BTN),
+        html.Span(id="theta-type-info",style={"fontSize":"12px","color":"#37474f"}),
+        ],id="theta-type-nav-row",style={"display":"none"}),
+        html.Div([
         html.Div([
             html.Button("Knot within",id="within-btn",n_clicks=0,style=BTN_PRIMARY),
             html.Button("< Prev knot",id="within-prev-btn",n_clicks=0,style=BTN),
@@ -473,6 +478,67 @@ def create_app(G=None, title="Graph Planarity Visualization", pdbid="", is_topol
         if ctx.triggered_id=="next-btn":
             return (idx+1)%n
         return (idx-1)%n
+
+    def _theta_type_key(subgraph):
+        ky=subgraph.graph.get('knotted_yamada')
+        if ky and ky.get('name') and ky['name']!='T0_1':
+            return (ky.get('chirality') or '')+ky['name']
+        tc=subgraph.graph.get('theta_classification')
+        if tc:
+            name=tc.get('name')
+            if name and name!='T0_1':
+                return (tc.get('chirality') or '')+name
+            raw=tc.get('raw')
+            if raw and raw not in ('TMC','TooManyCrossings',''):
+                return f'unlisted:{raw}'
+        return 'unlisted'
+
+    def _theta_type_groups(subgraphs):
+        """Return [(type_key, first_index), ...] in order of first appearance."""
+        seen={}
+        order=[]
+        for i,s in enumerate(subgraphs):
+            t=_theta_type_key(s)
+            if t not in seen:
+                seen[t]=i
+                order.append(t)
+        return [(t,seen[t]) for t in order]
+
+    @app.callback(Output("subgraph-index","data",allow_duplicate=True),
+    Input("prev-type-btn","n_clicks"),Input("next-type-btn","n_clicks"),
+    State("subgraph-index","data"),prevent_initial_call=True)
+    def navigate_type(_prev,_next,idx):
+        subgraphs=state['multi_subgraphs']
+        if not subgraphs or state.get('obs_method')!='theta':
+            raise PreventUpdate
+        groups=_theta_type_groups(subgraphs)
+        if len(groups)<=1:
+            raise PreventUpdate
+        idx=(idx or 0)%len(subgraphs)
+        current_type=_theta_type_key(subgraphs[idx])
+        type_keys=[t for t,_ in groups]
+        pos=type_keys.index(current_type) if current_type in type_keys else 0
+        new_pos=(pos+1)%len(groups) if ctx.triggered_id=="next-type-btn" else (pos-1)%len(groups)
+        return groups[new_pos][1]
+
+    @app.callback(Output("theta-type-nav-row","style"),Output("theta-type-info","children"),
+    Input("subgraph-index","data"),Input("graph-version","data"))
+    def update_theta_type_nav(idx,_version):
+        if state.get('obs_method')!='theta':
+            return {"display":"none"},""
+        subgraphs=state['multi_subgraphs']
+        if not subgraphs:
+            return {"display":"none"},""
+        groups=_theta_type_groups(subgraphs)
+        if len(groups)<=1:
+            return {"display":"none"},""
+        idx=(idx or 0)%len(subgraphs)
+        current_type=_theta_type_key(subgraphs[idx])
+        type_keys=[t for t,_ in groups]
+        pos=type_keys.index(current_type) if current_type in type_keys else 0
+        count=sum(1 for s in subgraphs if _theta_type_key(s)==current_type)
+        text=f"type {current_type} ({pos+1} of {len(groups)}, {count} instance{'s' if count!=1 else ''})"
+        return ROW,text
 
     def wirtinger_block(nodes, graph=None):
         """Collapsible Gauss code / Wirtinger presentation of a loop, in the external tool's convention (z projection,
