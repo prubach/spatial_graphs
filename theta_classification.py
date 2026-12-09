@@ -107,6 +107,23 @@ def _load_knotted_results(path, graph, nodes):
         return None
 
 
+def load_knotted_thetas_from_cache(graph):
+    """Return cached knotted theta search results for `graph`, or None if not cached."""
+    ordered = nx.Graph()
+    ordered.add_nodes_from((n, dict(graph.nodes[n])) for n in sorted(graph, key=str))
+    ordered.add_edges_from(sorted((tuple(sorted((u, v), key=str)) for u, v in graph.edges()),
+                                  key=lambda edge: tuple(map(str, edge))))
+    if len({str(n) for n in ordered}) != len(ordered):
+        return None
+    nodes_ord = list(ordered)
+    labels = [(type(n).__module__, type(n).__qualname__, repr(n)) for n in nodes_ord]
+    idx = {n: i for i, n in enumerate(nodes_ord)}
+    edges_key = [[idx[u], idx[v]] for u, v in ordered.edges()]
+    path = _knotted_results_cache_path(labels, edges_key,
+                                       MAX_KNOTTED_THETAS, MAX_THETA_CANDIDATES, MAX_THETA_CYCLES)
+    return _load_knotted_results(path, graph, nodes_ord)
+
+
 def find_knotted_thetas(graph, positions=None, params=None, *, result_limit=MAX_KNOTTED_THETAS,
                         candidate_limit=MAX_THETA_CANDIDATES, cycle_limit=MAX_THETA_CYCLES,
                         time_limit=THETA_SEARCH_SECONDS, dual=False):

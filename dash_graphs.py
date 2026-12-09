@@ -13,7 +13,8 @@ import dash_cytoscape as cyto
 from dash import Dash, Input, Output, State, ctx, dcc, html, no_update
 from dash.exceptions import PreventUpdate
 
-from theta_classification import cached_theta_classification, find_knotted_thetas, is_theta_graph
+from theta_classification import (cached_theta_classification, find_knotted_thetas,
+                                   is_theta_graph, load_knotted_thetas_from_cache)
 from graph_algorithms import (
     HOMFLY_TIMEOUT,
     KNOT_CACHE_DIR,
@@ -723,17 +724,26 @@ def create_app(G=None, title="Graph Planarity Visualization", pdbid="", is_topol
             graph=state['G']
             positions=state.get('node_pos_3d')
             params=dict(state.get('graph_params',{}))
-            job={'graph':graph,'running':True}
-            state['theta_job']=job
-            def search():
-                try:
-                    job['result']=find_knotted_thetas(graph,positions,params)
-                except Exception as e:
-                    job['error']=str(e)
-                finally:
-                    job['running']=False
-            threading.Thread(target=search,daemon=True).start()
-            return no_update,no_update,no_update,no_update,"Searching for knotted theta curves in the background...",False
+            try:
+                _from_cache=load_knotted_thetas_from_cache(graph)
+            except Exception:
+                _from_cache=None
+            if _from_cache is not None:
+                state['theta_job']=None
+                method="theta"
+                res=compute_obstructions(graph,state['pos'],method,theta_results=_from_cache)
+            else:
+                job={'graph':graph,'running':True}
+                state['theta_job']=job
+                def search():
+                    try:
+                        job['result']=find_knotted_thetas(graph,positions,params)
+                    except Exception as e:
+                        job['error']=str(e)
+                    finally:
+                        job['running']=False
+                threading.Thread(target=search,daemon=True).start()
+                return no_update,no_update,no_update,no_update,"Searching for knotted theta curves in the background...",False
         else:
             state['theta_job']=None
             method={"find-k33-btn":"k33","find-k33knot-btn":"k33knot","find-k5knot-btn":"k5knot"}.get(ctx.triggered_id,"k5")
