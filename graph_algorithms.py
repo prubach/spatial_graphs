@@ -991,6 +991,76 @@ def _compare_knot_labels(contracted, original):
 
 
 KNOT_CACHE_DIR = os.environ.get('KNOT_CACHE_DIR', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'knot_cache'))
+
+# --- SQLite-backed cache for theta classifications (replaces 200k+ individual JSON files) ---
+
+_theta_db_local = threading.local()
+
+def _theta_db():
+    """Return a per-thread SQLite connection to theta_cache.db (opened lazily, WAL mode)."""
+    import sqlite3, atexit
+    if getattr(_theta_db_local, 'conn', None) is None:
+        db_path = os.path.join(KNOT_CACHE_DIR, 'theta_cache.db')
+        os.makedirs(KNOT_CACHE_DIR, exist_ok=True)
+        conn = sqlite3.connect(db_path, timeout=30, check_same_thread=False)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("CREATE TABLE IF NOT EXISTS theta_cache (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        conn.commit()
+        atexit.register(conn.close)
+        _theta_db_local.conn = conn
+    return _theta_db_local.conn
+
+def _theta_db_read(key):
+    import json as _j
+    try:
+        row = _theta_db().execute("SELECT value FROM theta_cache WHERE key=?", (key,)).fetchone()
+        return _j.loads(row[0]) if row else None
+    except Exception:
+        return None
+
+def _theta_db_write(key, data):
+    import json as _j
+    try:
+        _theta_db().execute("INSERT OR IGNORE INTO theta_cache (key, value) VALUES (?, ?)",
+                            (key, _j.dumps(data, separators=(',', ':'), allow_nan=False)))
+        _theta_db().commit()
+    except Exception as e:
+        logging.warning("Failed to write theta DB entry %s: %s", key[:16], e)
+
+def _theta_db_migrate():
+    """Import all theta_classification_*.json files into theta_cache.db and delete them.
+    Returns the number of entries imported."""
+    import glob, re, json as _j
+    files = glob.glob(os.path.join(KNOT_CACHE_DIR, 'theta_classification_*.json'))
+    if not files:
+        return 0
+    conn = _theta_db()
+    total = len(files)
+    migrated = 0
+    for i, path in enumerate(files):
+        m = re.match(r'^theta_classification_([0-9a-f]{64})\.json$', os.path.basename(path))
+        if not m:
+            continue
+        key = m.group(1)
+        try:
+            with open(path) as f:
+                data = _j.load(f)
+            conn.execute("INSERT OR IGNORE INTO theta_cache (key, value) VALUES (?, ?)",
+                         (key, _j.dumps(data, separators=(',', ':'), allow_nan=False)))
+            migrated += 1
+        except (OSError, ValueError):
+            pass
+        if (i + 1) % 5000 == 0:
+            conn.commit()
+            _log(f"theta_cache: migrated {i + 1}/{total}...")
+    conn.commit()
+    for path in files:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+    return migrated
 def _knot_cache_path(graph, node_pos_3d, tries, kind='', params=None):
     """Cache file path: <pdbid>/<pdbid>_<chain>_<source>_<within>_<subgraph index>_<nodes>n_<hash>.json.
     The hash covers the graph's edges, node coordinates and the HOMFLY settings, so graphs that

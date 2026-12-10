@@ -424,11 +424,15 @@ def find_theta_subgraphs(graph, limit=MAX_THETA_CURVES):
     return found
 
 
-def _theta_cache_path(kind, payload):
-    import graph_algorithms as ga
+def _theta_cache_key(kind, payload):
+    """SHA256 key used for SQLite-backed caches (classification)."""
     encoded = json.dumps([THETA_CACHE_VERSION, kind, payload], separators=(',', ':'), allow_nan=False)
-    digest = hashlib.sha256(encoded.encode()).hexdigest()
-    return os.path.join(ga.KNOT_CACHE_DIR, f'theta_{kind}_{digest}.json')
+    return hashlib.sha256(encoded.encode()).hexdigest()
+
+def _theta_cache_path(kind, payload):
+    """File path for JSON-backed caches (search, knotted — few files, larger payloads)."""
+    import graph_algorithms as ga
+    return os.path.join(ga.KNOT_CACHE_DIR, f'theta_{kind}_{_theta_cache_key(kind, payload)}.json')
 
 
 def cached_theta_subgraphs(graph, limit=MAX_THETA_CURVES):
@@ -627,14 +631,14 @@ def cached_theta_classification(subgraph, node_pos_3d=None, method='topoly'):
     if not is_theta_graph(subgraph):
         raise ValueError("Not a theta graph: need two degree-3 nodes joined by three arcs")
     arcs = _topoly_arcs(subgraph, node_pos_3d)
-    path = _theta_cache_path('classification', [method, arcs])
+    key = _theta_cache_key('classification', [method, arcs])
     import graph_algorithms as ga
-    result = ga._read_json(path)
+    result = ga._theta_db_read(key)
     if (isinstance(result, dict) and result.get('method') == method
-            and all(key in result for key in ('name', 'chirality', 'polynomial'))):
+            and all(k in result for k in ('name', 'chirality', 'polynomial'))):
         return result
     if result is not None:
-        log.warning("Invalid theta classification cache %s; recomputing", path)
+        log.warning("Invalid theta classification cache for key %s; recomputing", key[:16])
     result = _classify_topoly(arcs) if method == 'topoly' else _classify_knotpy(arcs)
-    ga._write_json(path, result)
+    ga._theta_db_write(key, result)
     return result

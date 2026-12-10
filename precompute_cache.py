@@ -225,9 +225,16 @@ def main():
                     help="only find the obstructions, skip the knot analysis within each of them")
     ap.add_argument("--refresh-reports", action="store_true",
                     help="regenerate summary PDFs for existing reports without recomputing analyses")
+    ap.add_argument("--migrate-theta-cache", action="store_true",
+                    help="import existing theta_classification_*.json files into theta_cache.db and exit")
     ap.add_argument("-j", "--jobs", type=int, default=os.cpu_count() or 1,
                     help="number of parallel worker processes (default: all CPUs)")
     args = ap.parse_args()
+    if args.migrate_theta_cache:
+        from graph_algorithms import _theta_db_migrate, _log
+        n = _theta_db_migrate()
+        _log(f"Migrated {n} theta classification entries into theta_cache.db")
+        return
     if args.jobs < 1:
         ap.error("--jobs must be positive")
     sources = ("simplified", "topoly") if args.source == "both" else (args.source,)
