@@ -377,6 +377,13 @@ def _migrate_sections(report):
         report['sections']['theta'] = {'title': title, 'limitations': limits, 'status': 'not_precomputed',
                                        'search_version': KNOTTED_THETA_SEARCH_VERSION}
         changed = True
+    elif theta:
+        for entry in theta.get('results', []):
+            for view in ('original', 'simplified'):
+                an = entry.get('analysis', {}).get(view, {})
+                if an.get('status') == 'partial' and 'knotted_loops' in an and 'homfly' not in an:
+                    an['status'] = 'complete'
+                    changed = True
     return changed
 
 
@@ -507,7 +514,8 @@ def update_found_batch(graph, positions, params, key, updates, generate_pdf=True
                         entry['analysis'][view].pop('error', None)
                 if current.get('status') == 'complete' and detail.get('status') == 'partial':
                     entry['analysis'][view]['status'] = 'complete'
-                if 'knotted_loops' in entry['analysis'][view] and 'homfly' in entry['analysis'][view]:
+                if 'knotted_loops' in entry['analysis'][view] and (
+                        'homfly' in entry['analysis'][view] or 'homfly' not in detail):
                     entry['analysis'][view]['status'] = 'complete'
         if 'results' in section:
             warnings = () if section.get('retained_complete_search') else section.get('search_warnings', ())

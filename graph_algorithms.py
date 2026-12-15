@@ -641,7 +641,7 @@ def _iter_k5_minors(graph, must_contain=None, limit=1000, deadline=None, strict=
             _log(f'  K_5 enumeration: {total} edge-removal combinations in a block of {len(block)} nodes')
         for removed in combinations(deletable, r):
             if deadline is not None and time.monotonic() > deadline:
-                raise TimeoutError
+                raise TimeoutError('K_5 enumeration deadline exceeded')
             gone = set(removed)
             core = nx.MultiGraph()
             for i, (u, v, _) in enumerate(chains):
@@ -709,9 +709,12 @@ def find_knotted_k5_minors(graph, node_pos_3d=None, params=None, max_results=Non
                     found[ek] = model
                     if max_results is not None and len(found) >= max_results:
                         raise StopIteration
-    except TimeoutError:
+    except TimeoutError as e:
         if raise_on_timeout:
-            raise
+            raise TimeoutError(
+                f'k5knot search timed out after {time_limit}s: {i + 1}/{len(loops)} loops processed, '
+                f'{len(found)} K_5 minors found (re-run to continue from cache)'
+            ) from e
         log.warning('Knotted K_5 minor search stopped after %ss; %d found', time_limit, len(found))
     except StopIteration:
         pass

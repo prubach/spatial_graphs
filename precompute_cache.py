@@ -1,3 +1,4 @@
+# -*- coding: utf-8 -*-
 """Precompute graph analyses and JSON/PDF reports for structures and chains.
 
 For simplified and Topoly/Internal inputs available in data/ this computes, as the app does,
@@ -89,7 +90,7 @@ def find_task(pdbid, method, source="simplified"):
     elif method == "k5":
         subs = find_k5_minors(G, raise_on_timeout=True)
     elif method == "k5knot":
-        subs = find_knotted_k5_minors(G, node_pos_3d, params, raise_on_timeout=True)
+        subs = find_knotted_k5_minors(G, node_pos_3d, params, raise_on_timeout=True, time_limit=18000)
     else:
         subs = find_obstructions(G, method, **kwargs)
     _log(f"{pdbid} {method}: {len(subs)} subgraphs")
@@ -122,7 +123,7 @@ def whole_graph_task(pdbid, source="simplified"):
     return [reports.loop_data(loop) for loop in _validated_loops(G, positions, params)]
 
 
-def run(ids, methods, subgraphs, jobs, source="simplified"):
+def run(ids, methods, subgraphs, jobs, source="simplified", theta_subgraphs=False):
     failures = []
     warnings = []
     available = []
@@ -178,9 +179,10 @@ def run(ids, methods, subgraphs, jobs, source="simplified"):
                     graph, positions, params = _context(pdbid, source)
                     reports.publish_found(graph, positions, params, method, found, generate_pdf=False)
                     _log(f'{pdbid} {source}: report updated ({method})')
+                    run_subs = (subgraphs and method != 'theta') or (theta_subgraphs and method == 'theta')
                     sections[pdbid, method] = {'found': found, 'updates': [],
-                                                'remaining': 2 * len(found) if subgraphs and method != 'theta' else 0}
-                    if subgraphs and method != 'theta':
+                                                'remaining': 2 * len(found) if run_subs else 0}
+                    if run_subs:
                         for idx, sub in enumerate(found):
                             for simplified in (False, True):
                                 task = ex.submit(subgraph_task, pdbid, method, idx, sub, simplified, source)
@@ -223,6 +225,9 @@ def main():
     ap.add_argument("--methods", nargs="+", choices=METHODS, default=list(METHODS))
     ap.add_argument("--no-subgraphs", action="store_true",
                     help="only find the obstructions, skip the knot analysis within each of them")
+    ap.add_argument("--theta-subgraphs", action="store_true",
+                    help="also run original+simplified loop analysis within each knotted theta curve "
+                         "(skipped by default; can produce many thousands of tasks)")
     ap.add_argument("--refresh-reports", action="store_true",
                     help="regenerate summary PDFs for existing reports without recomputing analyses")
     ap.add_argument("--migrate-theta-cache", action="store_true",
@@ -231,7 +236,7 @@ def main():
                     help="number of parallel worker processes (default: all CPUs)")
     args = ap.parse_args()
     if args.migrate_theta_cache:
-        from graph_algorithms import _theta_db_migrate, _log
+        from graph_algorithms import _theta_db_migrate
         n = _theta_db_migrate()
         _log(f"Migrated {n} theta classification entries into theta_cache.db")
         return
@@ -264,7 +269,8 @@ def main():
                     failures.append(f"{pdbid} {source} report refresh: {e}")
         elif selected:
             try:
-                run(selected, args.methods, not args.no_subgraphs, args.jobs, source)
+                run(selected, args.methods, not args.no_subgraphs, args.jobs, source,
+                    theta_subgraphs=args.theta_subgraphs)
             except Exception as e:
                 failures.append(f"{source}: {e}")
     if failures:
