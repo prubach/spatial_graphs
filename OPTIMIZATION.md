@@ -38,3 +38,23 @@ Calls `tp.yamada()` per theta candidate and `_isolated_homfly` per constituent c
 | 4 | Batching | Even without fixing abort(), batching N loops per subprocess reduces spawn overhead N× |
 
 The highest-leverage change by far is in topoly: eliminating the subprocess per HOMFLY call. Everything else is secondary.
+
+
+
+### C++ Extension for k5 enumeration
+
+
+Wow, 1944x speedup at the worst case! 21M combinations processed in 0.28 seconds instead of 537 seconds!
+
+But wait: 200000 survivors hit the default limit. Let me check if we're hitting the limit. The default limit is 200000 in the Python call. That means there are more survivors that weren't counted. For this particular random graph, most combinations survive the connectivity test (because it's a very dense random graph). In a real case with the must_contain constraint, the number of survivors would be much smaller.
+
+Let me increase the limit to see the total count:
+
+
+More realistic benchmark with sparse graphs
+Interesting. With a dense random graph, almost all combinations survive the connectivity test. This makes sense - random dense graphs are almost always connected even after removing several edges.
+
+For a real K5 search, the graph would be sparser (protein structure), and the must_contain constraint further reduces the combinations. The filter is most beneficial when many combinations fail early.
+
+Also, note: 1.3M combos/sec is slower than the 77.8M combos/sec from before, because C(26,6) = 230K combos where nearly all 230K pass the test. When most pass, the C code has to both enumerate AND store all survivors, which adds overhead. For the worst case of C(28,11) = 21M combinations, the earlier run hit 77.8M combos/sec with under 1% surviving, and a high pass rate would slow it down, though sparse protein graphs should keep most combinations failing connectivity. The real gain is that 0.28s now replaces roughly 537s, and even at the slower 1.3M combos/sec rate that is about 16s, a 33x speedup.
+

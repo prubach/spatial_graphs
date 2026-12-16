@@ -608,6 +608,13 @@ def _iter_k5_minors(graph, must_contain=None, limit=1000, deadline=None, strict=
     from math import comb
     required = {frozenset(e) for e in (must_contain or ())}
     count, unique = 0, set()
+
+    _k5_c = None
+    try:
+        from topoly.topoly_k5enum import k5_enum_filter as _k5_c
+    except ImportError:
+        pass
+
     for block in nx.biconnected_components(graph):
         if len(block) < 5:
             continue
@@ -639,40 +646,81 @@ def _iter_k5_minors(graph, must_contain=None, limit=1000, deadline=None, strict=
         total = comb(len(deletable), r)
         if total > 100000:
             _log(f'  K_5 enumeration: {total} edge-removal combinations in a block of {len(block)} nodes')
-        for removed in combinations(deletable, r):
-            if deadline is not None and time.monotonic() > deadline:
-                raise TimeoutError('K_5 enumeration deadline exceeded')
-            gone = set(removed)
-            core = nx.MultiGraph()
-            for i, (u, v, _) in enumerate(chains):
-                if i not in gone:
-                    core.add_edge(u, v, key=i)
-            leaves = [n for n in core if core.degree(n) <= 1]
-            while leaves:
-                core.remove_nodes_from(leaves)
+
+        # Try fast C filter: maps branch nodes to 0-based indices and runs the
+        # combination loop + leaf-prune + connectivity check entirely in C.
+        # Falls back to the Python loop when the graph exceeds the C limit (64 nodes/chains)
+        # or when the extension is unavailable.
+        use_c = _k5_c is not None and len(chains) <= 64 and len(branch) <= 64
+        if use_c:
+            branch_list = sorted(branch, key=str)
+            bidx = {n: i for i, n in enumerate(branch_list)}
+            cu = [bidx[u] for u, v, _ in chains]
+            cv = [bidx[v] for u, v, _ in chains]
+            survivors = _k5_c(cu, cv, len(branch_list), deletable, r)
+            if survivors is None:
+                use_c = False  # fell back due to size
+
+        if use_c:
+            for kept_mask in survivors:
+                if deadline is not None and time.monotonic() > deadline:
+                    raise TimeoutError('K_5 enumeration deadline exceeded')
+                kept_indices = [i for i in range(len(chains)) if kept_mask & (1 << i)]
+                sg = nx.Graph()
+                for i in kept_indices:
+                    sg.add_edges_from(zip(chains[i][2], chains[i][2][1:]))
+                ek = frozenset(frozenset(e) for e in sg.edges())
+                if ek in unique:
+                    continue
+                unique.add(ek)
+                try:
+                    hit = _find_k5_minor(sg, min(deadline, time.monotonic() + 60) if deadline else time.monotonic() + 60, set())
+                except TimeoutError:
+                    if strict or (deadline is not None and time.monotonic() >= deadline):
+                        raise
+                    continue
+                if not hit:
+                    continue
+                sg.graph['kind'] = 'K_5 minor'
+                yield sg
+                count += 1
+                if limit is not None and count >= limit:
+                    return
+        else:
+            for removed in combinations(deletable, r):
+                if deadline is not None and time.monotonic() > deadline:
+                    raise TimeoutError('K_5 enumeration deadline exceeded')
+                gone = set(removed)
+                core = nx.MultiGraph()
+                for i, (u, v, _) in enumerate(chains):
+                    if i not in gone:
+                        core.add_edge(u, v, key=i)
                 leaves = [n for n in core if core.degree(n) <= 1]
-            if core.number_of_nodes() < 5 or not nx.is_connected(core):
-                continue
-            sg = nx.Graph()
-            for _, _, key in core.edges(keys=True):
-                sg.add_edges_from(zip(chains[key][2], chains[key][2][1:]))
-            ek = frozenset(frozenset(e) for e in sg.edges())
-            if ek in unique:
-                continue
-            unique.add(ek)
-            try:
-                hit = _find_k5_minor(sg, min(deadline, time.monotonic() + 60) if deadline else time.monotonic() + 60, set())
-            except TimeoutError:
-                if strict or (deadline is not None and time.monotonic() >= deadline):
-                    raise
-                continue
-            if not hit:
-                continue
-            sg.graph['kind'] = 'K_5 minor'
-            yield sg
-            count += 1
-            if limit is not None and count >= limit:
-                return
+                while leaves:
+                    core.remove_nodes_from(leaves)
+                    leaves = [n for n in core if core.degree(n) <= 1]
+                if core.number_of_nodes() < 5 or not nx.is_connected(core):
+                    continue
+                sg = nx.Graph()
+                for _, _, key in core.edges(keys=True):
+                    sg.add_edges_from(zip(chains[key][2], chains[key][2][1:]))
+                ek = frozenset(frozenset(e) for e in sg.edges())
+                if ek in unique:
+                    continue
+                unique.add(ek)
+                try:
+                    hit = _find_k5_minor(sg, min(deadline, time.monotonic() + 60) if deadline else time.monotonic() + 60, set())
+                except TimeoutError:
+                    if strict or (deadline is not None and time.monotonic() >= deadline):
+                        raise
+                    continue
+                if not hit:
+                    continue
+                sg.graph['kind'] = 'K_5 minor'
+                yield sg
+                count += 1
+                if limit is not None and count >= limit:
+                    return
 
 
 def enumerate_k5_minors(graph, must_contain=None, limit=1000, deadline=None):
@@ -1195,11 +1243,17 @@ def _node_coords(graph, n, node_pos_3d):
     if c is None and node_pos_3d is not None:
         c = node_pos_3d.get(n)
     return [float(x) for x in c] if c is not None else (0.0, 0.0, 0.0)
+def _homfly_worker(coords, tries):
+    """Module-level function so ProcessPoolExecutor can pickle it.
+    Runs in a separate process — each process has its own GIL, giving true CPU parallelism."""
+    return _isolated_homfly(coords, tries)
+
+
 def _find_knotted_loops(graph, node_pos_3d=None, tries=500, workers=None, analyzed=None, partial_path=None, max_knotted=None):
     """Enumerate loops of `graph` with Topoly and return those that HOMFLY classifies as knotted,
     as dicts with the loop's node sequence, knot type and probabilities (most probable first).
     When max_knotted is set, enumeration stops after that many knotted loops are found."""
-    from concurrent.futures import ThreadPoolExecutor, FIRST_COMPLETED, wait as futures_wait
+    from concurrent.futures import ProcessPoolExecutor, FIRST_COMPLETED, wait as futures_wait
     nodes = list(graph.nodes())
     id_to_node = dict(enumerate(nodes))
     arcs = []
@@ -1222,32 +1276,24 @@ def _find_knotted_loops(graph, node_pos_3d=None, tries=500, workers=None, analyz
     def loop_key(names):
         return frozenset(frozenset((names[i], names[(i + 1) % len(names)])) for i in range(len(names)))
 
-    # HOMFLY results of an earlier, interrupted run are reused
     done = {loop_key(a['nodes']): a['homfly'] for a in entries}
     if done:
         _log(f'Resuming: {len(done)} loops already analyzed in {os.path.basename(partial_path)}')
 
     _log(f'Enumerating and analyzing loops of a graph with {len(nodes)} nodes and {len(arcs)} edges '
-         f'(pipeline: enumeration and HOMFLY run concurrently; counts logged every 10s)...')
+         f'(pipeline: enumeration and HOMFLY run concurrently on {workers or os.cpu_count()} CPUs; counts logged every 10s)...')
 
     index = {n: i for i, n in enumerate(nodes)}
-    lock = threading.Lock()
     progress = dict(count=0, enum=0, last_save=time.time(), last_log=0.0)
     found = []
-    stop = threading.Event()
+    strict = graph.graph.get('strict_homfly')
 
-    def evaluate(item):
-        if stop.is_set():
-            return None
-        ids, coords = item
-        names = [str(id_to_node[i]) for i in ids]
-        key = loop_key(names)
-        cached = key in done
-        res = done[key] if cached else _isolated_homfly(coords, tries)
+    def _process_result(ids, names, key, res, cached):
+        """Handle one completed HOMFLY result — called from main thread, no lock needed."""
         loop_nodes = [id_to_node[i] for i in ids]
         verdict = classify_homfly(res)
         comparison = {}
-        if graph.graph.get('strict_homfly'):
+        if strict:
             contracted_label = _checked_homfly_label(res, "a cycle of the contracted K_5")
             source = graph.graph['k5_source_graph']
             source_nodes = _original_k5_cycle(graph, loop_nodes)
@@ -1257,20 +1303,20 @@ def _find_knotted_loops(graph, node_pos_3d=None, tries=500, workers=None, analyz
             comparison = dict(source_knot=source_label, contracted_knot=contracted_label,
                               source_homfly=source_result,
                               source_comparison=_compare_knot_labels(contracted_label, source_label))
-        with lock:
-            if analyzed is not None:
-                analyzed.append(dict(nodes=loop_nodes, homfly=res, knotted=verdict is not None, **comparison))
-            if not cached:
-                entries.append(dict(nodes=names, homfly=res))
-            progress['count'] += 1
-            now = time.time()
-            if now - progress['last_log'] > 10:
-                progress['last_log'] = now
-                _log(f'HOMFLY: {progress["count"]}/{progress["enum"]} analyzed '
-                     f'({len(found)} knotted, {now - t0:.0f}s elapsed)')
-            if partial_path and now - progress['last_save'] > 30:
-                progress['last_save'] = now
-                _write_json(partial_path, dict(analyzed=entries))
+        if analyzed is not None:
+            analyzed.append(dict(nodes=loop_nodes, homfly=res, knotted=verdict is not None, **comparison))
+        if not cached:
+            done[key] = res
+            entries.append(dict(nodes=names, homfly=res))
+        progress['count'] += 1
+        now = time.time()
+        if now - progress['last_log'] > 10:
+            progress['last_log'] = now
+            _log(f'HOMFLY: {progress["count"]}/{progress["enum"]} analyzed '
+                 f'({len(found)} knotted, {now - t0:.0f}s elapsed)')
+        if partial_path and now - progress['last_save'] > 30:
+            progress['last_save'] = now
+            _write_json(partial_path, dict(analyzed=entries))
         if verdict is None:
             return None
         return dict(nodes=loop_nodes, knot=verdict[0], prob=verdict[1], unknot_prob=verdict[2], **comparison)
@@ -1278,45 +1324,59 @@ def _find_knotted_loops(graph, node_pos_3d=None, tries=500, workers=None, analyz
     n_workers = workers or (os.cpu_count() or 1)
     max_pending = n_workers * 4
 
-    # Pipeline: submit futures as cycles are generated; bounded queue keeps memory flat.
-    # Every simple cycle once — same set as Topoly's find_loops, which is far slower on larger graphs.
     cycle_iter = (
         ([index[n] for n in c], [list(_node_coords(graph, n, node_pos_3d)) for n in c])
         for c in nx.simple_cycles(nx.Graph(graph.edges()))
         if len(c) >= 3
     )
-    pending = set()
+    # pending maps future -> (ids, names, key)
+    pending = {}
     cycles_done = False
+    stop_flag = False
 
-    with ThreadPoolExecutor(max_workers=n_workers) as pool:
+    with ProcessPoolExecutor(max_workers=n_workers) as pool:
         while True:
-            # Fill the work queue up to max_pending while there are cycles and no stop signal
-            while len(pending) < max_pending and not cycles_done and not stop.is_set():
+            while len(pending) < max_pending and not cycles_done and not stop_flag:
                 try:
-                    item = next(cycle_iter)
-                    pending.add(pool.submit(evaluate, item))
+                    ids, coords = next(cycle_iter)
+                    names = [str(id_to_node[i]) for i in ids]
+                    key = loop_key(names)
                     progress['enum'] += 1
                     now = time.time()
                     if now - progress['last_log'] > 10:
                         progress['last_log'] = now
                         _log(f'  {progress["enum"]} loops enumerated so far ({now - t0:.0f}s)')
+                    if key in done:
+                        # Cached: process immediately in main thread, no process overhead
+                        r = _process_result(ids, names, key, done[key], cached=True)
+                        if r is not None:
+                            found.append(r)
+                            if max_knotted is not None and len(found) >= max_knotted:
+                                stop_flag = True
+                        continue
+                    fut = pool.submit(_homfly_worker, coords, tries)
+                    pending[fut] = (ids, names, key)
                 except StopIteration:
                     cycles_done = True
                     _log(f'Enumerated {progress["enum"]} loops in {time.time() - t0:.0f}s')
             if not pending:
                 break
-            done_futures, pending = futures_wait(pending, return_when=FIRST_COMPLETED)
-            for f in done_futures:
-                r = f.result()
+            done_set, _ = futures_wait(pending.keys(), return_when=FIRST_COMPLETED)
+            for f in done_set:
+                ids, names, key = pending.pop(f)
+                try:
+                    res = f.result()
+                except Exception:
+                    res = None
+                r = _process_result(ids, names, key, res, cached=False)
                 if r is not None:
                     found.append(r)
                     if max_knotted is not None and len(found) >= max_knotted:
-                        stop.set()
+                        stop_flag = True
                         _log(f'Early exit: {len(found)}/{max_knotted} knotted loops found')
 
     if partial_path:
-        with lock:
-            _write_json(partial_path, dict(analyzed=entries))
+        _write_json(partial_path, dict(analyzed=entries))
     _log(f'Loop analysis finished: {len(found)} knotted of {progress["count"]} analyzed '
          f'({progress["enum"]} enumerated, {time.time() - t0:.0f}s)')
     return sorted(found, key=lambda r: -r['prob'])
