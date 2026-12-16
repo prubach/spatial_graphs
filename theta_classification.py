@@ -252,9 +252,10 @@ def find_knotted_thetas(graph, positions=None, params=None, *, result_limit=MAX_
 
     def _prefetch_theta_cycles(theta, exclude_key):
         """Submit HOMFLY for theta constituent cycles not already cached or pending."""
-        for c in nx.simple_cycles(theta):
-            key = cycle_key(c)
-            if len(c) >= 3 and key != exclude_key and key not in cycle_labels and key not in _pending:
+        for _c in nx.simple_cycles(theta):
+            key = cycle_key(_c)
+            if len(_c) >= 3 and key != exclude_key and key not in cycle_labels and key not in _pending:
+                c = ga.canonical_cycle(_c, ordered.degree)
                 result = cached_cycles.get(key)
                 if result is None:
                     try:
@@ -328,9 +329,10 @@ def find_knotted_thetas(graph, positions=None, params=None, *, result_limit=MAX_
                         log.warning("knotpy classification failed: %s", e)
                 witness = cycle
                 if not knot and (not name or name == 'T0_1') and time.monotonic() < deadline:
-                    for constituent in nx.simple_cycles(theta):
-                        if len(constituent) < 3 or cycle_key(constituent) == cycle_edges:
+                    for _constituent in nx.simple_cycles(theta):
+                        if len(_constituent) < 3 or cycle_key(_constituent) == cycle_edges:
                             continue
+                        constituent = ga.canonical_cycle(_constituent, ordered.degree)
                         label = cycle_label(constituent)
                         if label and label != '0_1':
                             knot, witness = label, constituent
@@ -362,7 +364,8 @@ def find_knotted_thetas(graph, positions=None, params=None, *, result_limit=MAX_
                     reason = f"candidate limit ({candidate_limit}) reached"
                     return
 
-    for cycle, knot in seeds:
+    for _c, knot in seeds:
+        cycle = ga.canonical_cycle(_c, ordered.degree)
         key = cycle_key(cycle)
         if key in seen_cycles:
             continue
@@ -375,12 +378,13 @@ def find_knotted_thetas(graph, positions=None, params=None, *, result_limit=MAX_
             reason = f"cycle limit ({cycle_limit}) reached"
             break
     if not reason:
-        for cycle in nx.simple_cycles(ordered):
+        for _c in nx.simple_cycles(ordered):
             if time.monotonic() >= deadline:
                 reason = "time limit reached"
                 break
-            if len(cycle) < 3 or cycle_key(cycle) in seen_cycles:
+            if len(_c) < 3 or cycle_key(_c) in seen_cycles:
                 continue
+            cycle = ga.canonical_cycle(_c, ordered.degree)
             seen_cycles.add(cycle_key(cycle))
             cycles_examined += 1
             process_cycle(cycle, None)

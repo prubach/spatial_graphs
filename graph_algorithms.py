@@ -939,9 +939,30 @@ def simplify_subgraph_topoly(selected_graph, node_pos_3d=None, method='kmt'):
 log = logging.getLogger(__name__)
 HOMFLY_TIMEOUT = 1200
 def _isolated_homfly(chain, tries=None):
-    # Loops are closed curves, so `tries` (random closure) is unused: closure=Closure.CLOSED.
-    # liblmpoly is now a Python C extension that raises exceptions instead of calling abort(),
-    # so the call can be made directly from a thread with no subprocess overhead.
+    # Fast path: GIL-free C/C++ pipeline (FindLinkHomflyCode + LMKNOT without holding the GIL),
+    # enabling true CPU parallelism with ThreadPoolExecutor.
+    _tries = tries or 500
+    try:
+        from topoly.topoly_homfly_full import homfly_coords
+        emcode, poly = homfly_coords(chain, _tries)
+        if poly is None:
+            raise RuntimeError("homfly_coords returned None")
+        # Empty emcode = unknot (no crossings)
+        if not emcode or poly == '[[1]]':
+            return {'0_1': 1.0}
+        # Convert raw LMKNOT polynomial to knot name via topoly's dictionary
+        from topoly.invariants import translate_polvalues
+        from topoly.params import Translate
+        poly_key = poly.replace('\n', '|')
+        knot_name = translate_polvalues(
+            poly_key, 'Homfly', translate=Translate.YES,
+            chiral=True, minimal=True, external_dictionary='')
+        return {knot_name: 1.0} if knot_name else {poly_key: 1.0}
+    except ImportError:
+        pass
+    except Exception:
+        pass
+    # Fallback: full tp.homfly() path (holds GIL throughout; works with ProcessPoolExecutor)
     try:
         res = tp.homfly(chain, closure=tp.Closure.CLOSED, run_parallel=False, chiral=True, hide_trivial=False)
         if isinstance(res, str):
@@ -1155,6 +1176,26 @@ def _write_json(path, data):
         os.replace(tmp, path)
     except OSError:
         logging.warning('Could not write cache %s', path)
+def canonical_cycle(cycle, degree_fn=None):
+    """Return a canonical rotation and direction for a cycle node list.
+
+    Rotates so the node with the smallest (degree, str) key is first, then
+    orients so str(cycle[1]) <= str(cycle[-1]).  degree_fn should be callable
+    as degree_fn(node) → int (e.g. graph.degree); when None, only str is used.
+    """
+    n = len(cycle)
+    if n <= 2:
+        return list(cycle)
+    if degree_fn is not None:
+        start = min(range(n), key=lambda i: (degree_fn(cycle[i]), str(cycle[i])))
+    else:
+        start = min(range(n), key=lambda i: str(cycle[i]))
+    rotated = cycle[start:] + cycle[:start]
+    if str(rotated[1]) > str(rotated[-1]):
+        rotated = [rotated[0]] + rotated[1:][::-1]
+    return rotated
+
+
 def loop_edges(nodes):
     """Edge set (frozensets) of the cycle through `nodes`, ignoring a repeated closing node."""
     nodes = list(nodes)
@@ -1244,8 +1285,9 @@ def _node_coords(graph, n, node_pos_3d):
         c = node_pos_3d.get(n)
     return [float(x) for x in c] if c is not None else (0.0, 0.0, 0.0)
 def _homfly_worker(coords, tries):
-    """Module-level function so ProcessPoolExecutor can pickle it.
-    Runs in a separate process — each process has its own GIL, giving true CPU parallelism."""
+    """Module-level worker called by ThreadPoolExecutor threads.
+    _isolated_homfly releases the GIL during the C/C++ computation (FindLinkHomflyCode +
+    LMKNOT), so multiple threads can run HOMFLY calculations in parallel on separate CPUs."""
     return _isolated_homfly(coords, tries)
 
 
@@ -1253,7 +1295,7 @@ def _find_knotted_loops(graph, node_pos_3d=None, tries=500, workers=None, analyz
     """Enumerate loops of `graph` with Topoly and return those that HOMFLY classifies as knotted,
     as dicts with the loop's node sequence, knot type and probabilities (most probable first).
     When max_knotted is set, enumeration stops after that many knotted loops are found."""
-    from concurrent.futures import ProcessPoolExecutor, FIRST_COMPLETED, wait as futures_wait
+    from concurrent.futures import ThreadPoolExecutor, FIRST_COMPLETED, wait as futures_wait
     nodes = list(graph.nodes())
     id_to_node = dict(enumerate(nodes))
     arcs = []
@@ -1326,15 +1368,16 @@ def _find_knotted_loops(graph, node_pos_3d=None, tries=500, workers=None, analyz
 
     cycle_iter = (
         ([index[n] for n in c], [list(_node_coords(graph, n, node_pos_3d)) for n in c])
-        for c in nx.simple_cycles(nx.Graph(graph.edges()))
-        if len(c) >= 3
+        for c in (canonical_cycle(raw, graph.degree)
+                  for raw in nx.simple_cycles(nx.Graph(graph.edges()))
+                  if len(raw) >= 3)
     )
     # pending maps future -> (ids, names, key)
     pending = {}
     cycles_done = False
     stop_flag = False
 
-    with ProcessPoolExecutor(max_workers=n_workers) as pool:
+    with ThreadPoolExecutor(max_workers=n_workers) as pool:
         while True:
             while len(pending) < max_pending and not cycles_done and not stop_flag:
                 try:
