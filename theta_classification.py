@@ -18,6 +18,7 @@ import os
 import re
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from itertools import combinations, islice
 
 import networkx as nx
@@ -205,31 +206,61 @@ def find_knotted_thetas(graph, positions=None, params=None, *, result_limit=MAX_
     seen_cycles, seen_thetas, found, cycle_labels = set(), set(), [], {}
     examined, cycles_examined, unknown, unproven, uncertain_cycles = 0, 0, 0, 0, 0
     reason = None
+    _pending = {}  # key -> Future[homfly_result] for pre-submitted HOMFLY computations
+    _pool = ThreadPoolExecutor(max_workers=os.cpu_count() or 1)
 
     def cycle_key(cycle):
         return frozenset(frozenset((u, v)) for u, v in zip(cycle, cycle[1:] + cycle[:1]))
 
+    def _cycle_coords(cycle):
+        coords = []
+        for n in cycle:
+            coord = graph.nodes[n].get('coords')
+            if coord is None and positions is not None:
+                coord = positions.get(n)
+            if coord is None:
+                raise ValueError(f"No 3D coordinates for node {n!r}")
+            coords.append([float(c) for c in coord])
+        return coords
+
     def cycle_label(cycle):
         nonlocal uncertain_cycles
         key = cycle_key(cycle)
-        if key not in cycle_labels:
-            result = cached_cycles.get(key)
-            if result is None:
-                coordinates = []
-                for n in cycle:
-                    coord = graph.nodes[n].get('coords')
-                    if coord is None and positions is not None:
-                        coord = positions.get(n)
-                    if coord is None:
-                        raise ValueError(f"No 3D coordinates for node {n!r}")
-                    coordinates.append([float(c) for c in coord])
-                result = ga._isolated_homfly(coordinates, 500)
+        if key in cycle_labels:
+            return cycle_labels[key]
+        result = cached_cycles.get(key)
+        if result is None:
+            if key in _pending:
+                fut = _pending.pop(key)
+            else:
+                try:
+                    fut = _pool.submit(ga._isolated_homfly, _cycle_coords(cycle), 500)
+                except ValueError:
+                    cycle_labels[key] = None
+                    return None
             try:
-                cycle_labels[key] = ga._checked_homfly_label(result, 'a theta constituent cycle')
-            except (RuntimeError, ValueError, TypeError):
-                uncertain_cycles += 1
+                result = fut.result()
+            except Exception:
                 cycle_labels[key] = None
+                return None
+        try:
+            cycle_labels[key] = ga._checked_homfly_label(result, 'a theta constituent cycle')
+        except (RuntimeError, ValueError, TypeError):
+            uncertain_cycles += 1
+            cycle_labels[key] = None
         return cycle_labels[key]
+
+    def _prefetch_theta_cycles(theta, exclude_key):
+        """Submit HOMFLY for theta constituent cycles not already cached or pending."""
+        for c in nx.simple_cycles(theta):
+            key = cycle_key(c)
+            if len(c) >= 3 and key != exclude_key and key not in cycle_labels and key not in _pending:
+                result = cached_cycles.get(key)
+                if result is None:
+                    try:
+                        _pending[key] = _pool.submit(ga._isolated_homfly, _cycle_coords(c), 500)
+                    except ValueError:
+                        pass
 
     def process_cycle(cycle, knot):
         nonlocal examined, unknown, unproven, uncertain_cycles, reason
@@ -274,6 +305,8 @@ def find_knotted_thetas(graph, positions=None, params=None, *, result_limit=MAX_
                         found.append(theta)
                     reason = "time limit reached"
                     return
+                # Pre-submit constituent HOMFLY to run during Yamada/knotpy computation
+                _prefetch_theta_cycles(theta, cycle_edges)
                 try:
                     classification = cached_theta_classification(theta, positions, method='topoly')
                     theta.graph['theta_classification'] = classification
@@ -369,6 +402,7 @@ def find_knotted_thetas(graph, positions=None, params=None, *, result_limit=MAX_
         warnings.append(f"{unproven} theta candidate(s) have a trivial Yamada label, which does not prove they are unknotted")
     if invalid_cache:
         warnings.append(f"{invalid_cache} invalid cached loop record(s) were ignored")
+    _pool.shutdown(wait=False, cancel_futures=True)
     if found or not reason:
         try:
             _save_knotted_results(_results_path, found, _idx, warnings, examined)

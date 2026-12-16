@@ -890,26 +890,15 @@ def simplify_subgraph_topoly(selected_graph, node_pos_3d=None, method='kmt'):
     return simp_g
 log = logging.getLogger(__name__)
 HOMFLY_TIMEOUT = 1200
-_HOMFLY_LOCK = threading.Lock()
-def _homfly_call(conn, chain, tries):
-    try:
-        conn.send(tp.homfly(chain, closure=tp.Closure.CLOSED, run_parallel=False))
-    except Exception:
-        conn.send(None)
-    conn.close()
 def _isolated_homfly(chain, tries=None):
     # Loops are closed curves, so `tries` (random closure) is unused: closure=Closure.CLOSED.
-    """Run tp.homfly in a fresh interpreter so a liblmpoly abort() only loses this chain.
-    A subprocess (not fork) is used because forking this multithreaded process from several
-    threads yields children with a corrupted heap ("malloc(): corrupted top size") or deadlocks."""
-    import pickle
-    import subprocess
-    import sys
-    worker = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'homfly_worker.py')
+    # liblmpoly is now a Python C extension that raises exceptions instead of calling abort(),
+    # so the call can be made directly from a thread with no subprocess overhead.
     try:
-        proc = subprocess.run([sys.executable, worker], input=pickle.dumps((chain, tries)),
-                              stdout=subprocess.PIPE, timeout=HOMFLY_TIMEOUT)
-        return pickle.loads(proc.stdout) if proc.returncode == 0 and proc.stdout else None
+        res = tp.homfly(chain, closure=tp.Closure.CLOSED, run_parallel=False, chiral=True, hide_trivial=False)
+        if isinstance(res, str):
+            return {res: 1.0} if res else None
+        return res or None
     except Exception:
         return None
 def _evaluate_subgraph_knot_worker(arcs_4d, node_coords_list, tries=500):
@@ -1124,7 +1113,7 @@ def loop_edges(nodes):
     if len(nodes) > 1 and nodes[0] == nodes[-1]:
         nodes = nodes[:-1]
     return {frozenset((nodes[i], nodes[(i + 1) % len(nodes)])) for i in range(len(nodes))}
-def find_knotted_loops(graph, node_pos_3d=None, tries=500, workers=None, params=None):
+def find_knotted_loops(graph, node_pos_3d=None, tries=500, workers=None, params=None, max_knotted=None):
     """Cached wrapper around _find_knotted_loops; results are stored as JSON files in KNOT_CACHE_DIR
     together with the `params` (PDB ID, source, reduction, numbering, ...) they were computed for, the
     nodes of the analyzed graph and every loop that was analyzed, also those without a knot."""
@@ -1145,7 +1134,8 @@ def find_knotted_loops(graph, node_pos_3d=None, tries=500, workers=None, params=
         pass
     analyzed = []
     loops = _find_knotted_loops(graph, node_pos_3d, tries, workers, analyzed=analyzed,
-                                partial_path=path[:-len('.json')] + '.partial.json')
+                                partial_path=path[:-len('.json')] + '.partial.json',
+                                max_knotted=max_knotted)
     disagreements = sum(a.get('source_comparison') == 'different' for a in analyzed)
     if graph.graph.get('strict_homfly'):
         graph.graph['contraction_disagreements'] = disagreements
@@ -1205,10 +1195,11 @@ def _node_coords(graph, n, node_pos_3d):
     if c is None and node_pos_3d is not None:
         c = node_pos_3d.get(n)
     return [float(x) for x in c] if c is not None else (0.0, 0.0, 0.0)
-def _find_knotted_loops(graph, node_pos_3d=None, tries=500, workers=None, analyzed=None, partial_path=None):
+def _find_knotted_loops(graph, node_pos_3d=None, tries=500, workers=None, analyzed=None, partial_path=None, max_knotted=None):
     """Enumerate loops of `graph` with Topoly and return those that HOMFLY classifies as knotted,
-    as dicts with the loop's node sequence, knot type and probabilities (most probable first)."""
-    from concurrent.futures import ThreadPoolExecutor
+    as dicts with the loop's node sequence, knot type and probabilities (most probable first).
+    When max_knotted is set, enumeration stops after that many knotted loops are found."""
+    from concurrent.futures import ThreadPoolExecutor, FIRST_COMPLETED, wait as futures_wait
     nodes = list(graph.nodes())
     id_to_node = dict(enumerate(nodes))
     arcs = []
@@ -1226,33 +1217,28 @@ def _find_knotted_loops(graph, node_pos_3d=None, tries=500, workers=None, analyz
     import time
     t0 = time.time()
     partial = (_read_json(partial_path) or {}) if partial_path else {}
-    _log(f'Enumerating loops of a graph with {len(nodes)} nodes and {len(arcs)} edges '
-         f'(exponential in the number of independent cycles; counts are logged every 10s)...')
-    # every simple cycle once; same set as Topoly's find_loops, which is far slower on larger graphs
-    index = {n: i for i, n in enumerate(nodes)}
-    unique, last = [], time.time()
-    for cycle in nx.simple_cycles(nx.Graph(graph.edges())):
-        if len(cycle) >= 3:
-            ids = [index[n] for n in cycle]
-            unique.append((ids, [list(_node_coords(graph, n, node_pos_3d)) for n in cycle]))
-        if time.time() - last > 10:
-            last = time.time()
-            _log(f'  {len(unique)} loops enumerated so far ({last - t0:.0f}s)')
-    _log(f'Found {len(unique)} loops in {time.time() - t0:.0f}s')
+    entries = list(partial.get('analyzed', []))
 
     def loop_key(names):
         return frozenset(frozenset((names[i], names[(i + 1) % len(names)])) for i in range(len(names)))
 
     # HOMFLY results of an earlier, interrupted run are reused
-    entries = list(partial.get('analyzed', []))
     done = {loop_key(a['nodes']): a['homfly'] for a in entries}
     if done:
         _log(f'Resuming: {len(done)} loops already analyzed in {os.path.basename(partial_path)}')
+
+    _log(f'Enumerating and analyzing loops of a graph with {len(nodes)} nodes and {len(arcs)} edges '
+         f'(pipeline: enumeration and HOMFLY run concurrently; counts logged every 10s)...')
+
+    index = {n: i for i, n in enumerate(nodes)}
     lock = threading.Lock()
-    progress = dict(count=0, last_save=time.time(), last_log=0.0)
-    total = len(unique)
+    progress = dict(count=0, enum=0, last_save=time.time(), last_log=0.0)
+    found = []
+    stop = threading.Event()
 
     def evaluate(item):
+        if stop.is_set():
+            return None
         ids, coords = item
         names = [str(id_to_node[i]) for i in ids]
         key = loop_key(names)
@@ -1278,9 +1264,10 @@ def _find_knotted_loops(graph, node_pos_3d=None, tries=500, workers=None, analyz
                 entries.append(dict(nodes=names, homfly=res))
             progress['count'] += 1
             now = time.time()
-            if now - progress['last_log'] > 10 or progress['count'] == total:
+            if now - progress['last_log'] > 10:
                 progress['last_log'] = now
-                _log(f'HOMFLY: {progress["count"]}/{total} loops analyzed ({now - t0:.0f}s elapsed)')
+                _log(f'HOMFLY: {progress["count"]}/{progress["enum"]} analyzed '
+                     f'({len(found)} knotted, {now - t0:.0f}s elapsed)')
             if partial_path and now - progress['last_save'] > 30:
                 progress['last_save'] = now
                 _write_json(partial_path, dict(analyzed=entries))
@@ -1288,16 +1275,51 @@ def _find_knotted_loops(graph, node_pos_3d=None, tries=500, workers=None, analyz
             return None
         return dict(nodes=loop_nodes, knot=verdict[0], prob=verdict[1], unknot_prob=verdict[2], **comparison)
 
-    with ThreadPoolExecutor(max_workers=workers or min(8, os.cpu_count() or 1)) as pool:
-        found = [r for r in pool.map(evaluate, unique) if r is not None]
+    n_workers = workers or (os.cpu_count() or 1)
+    max_pending = n_workers * 4
+
+    # Pipeline: submit futures as cycles are generated; bounded queue keeps memory flat.
+    # Every simple cycle once — same set as Topoly's find_loops, which is far slower on larger graphs.
+    cycle_iter = (
+        ([index[n] for n in c], [list(_node_coords(graph, n, node_pos_3d)) for n in c])
+        for c in nx.simple_cycles(nx.Graph(graph.edges()))
+        if len(c) >= 3
+    )
+    pending = set()
+    cycles_done = False
+
+    with ThreadPoolExecutor(max_workers=n_workers) as pool:
+        while True:
+            # Fill the work queue up to max_pending while there are cycles and no stop signal
+            while len(pending) < max_pending and not cycles_done and not stop.is_set():
+                try:
+                    item = next(cycle_iter)
+                    pending.add(pool.submit(evaluate, item))
+                    progress['enum'] += 1
+                    now = time.time()
+                    if now - progress['last_log'] > 10:
+                        progress['last_log'] = now
+                        _log(f'  {progress["enum"]} loops enumerated so far ({now - t0:.0f}s)')
+                except StopIteration:
+                    cycles_done = True
+                    _log(f'Enumerated {progress["enum"]} loops in {time.time() - t0:.0f}s')
+            if not pending:
+                break
+            done_futures, pending = futures_wait(pending, return_when=FIRST_COMPLETED)
+            for f in done_futures:
+                r = f.result()
+                if r is not None:
+                    found.append(r)
+                    if max_knotted is not None and len(found) >= max_knotted:
+                        stop.set()
+                        _log(f'Early exit: {len(found)}/{max_knotted} knotted loops found')
+
     if partial_path:
         with lock:
             _write_json(partial_path, dict(analyzed=entries))
-    _log(f'Loop analysis finished: {len(found)} knotted of {total} loops')
+    _log(f'Loop analysis finished: {len(found)} knotted of {progress["count"]} analyzed '
+         f'({progress["enum"]} enumerated, {time.time() - t0:.0f}s)')
     return sorted(found, key=lambda r: -r['prob'])
-def _homfly_child(conn, arcs_4d, node_coords_list, tries):
-    conn.send(_evaluate_subgraph_knot_worker(arcs_4d, node_coords_list, tries))
-    conn.close()
 def test_obstruction_knot_homfly(subgraph, node_pos_3d=None, tries=500):
     """Test if the obstruction subgraph forms a knot using Topoly's HOMFLY algorithm with `tries` tries.
     Returns (knot_type, probability)."""
@@ -1363,28 +1385,8 @@ def test_obstruction_knot_homfly(subgraph, node_pos_3d=None, tries=500):
 
     node_coords_list = [node_coords[n] for n in subgraph.nodes() if n in node_coords]
 
-    # Run in a child process: liblmpoly can abort() (buffer overflow) or hang on large
-    # inputs, which must not take down the app.
-    with _HOMFLY_LOCK:
-        ctx = mp.get_context('fork')
-        recv, send = ctx.Pipe(duplex=False)
-        proc = ctx.Process(target=_homfly_child, args=(send, arcs_4d, node_coords_list, tries))
-        try:
-            proc.start()
-            send.close()
-            if recv.poll(HOMFLY_TIMEOUT):
-                try:
-                    return recv.recv()
-                except EOFError:
-                    log.warning(f"HOMFLY worker crashed (exit code {proc.exitcode})")
-                    return None, 0.0
-            log.warning(f"HOMFLY computation timed out after {HOMFLY_TIMEOUT}s")
-            return None, 0.0
-        except Exception as e:
-            log.warning(f"HOMFLY worker failed: {e}")
-            return None, 0.0
-        finally:
-            if proc.is_alive():
-                proc.kill()
-            proc.join()
-            recv.close()
+    try:
+        return _evaluate_subgraph_knot_worker(arcs_4d, node_coords_list, tries)
+    except Exception as e:
+        log.warning(f"HOMFLY worker failed: {e}")
+        return None, 0.0
