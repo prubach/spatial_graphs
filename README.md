@@ -114,13 +114,15 @@ Long knot searches print progress to the console (loops enumerated, HOMFLY loops
 
 ```python
 from theta_classification import classify_theta_curve
-classify_theta_curve(subgraph, node_pos_3d, method="topoly")   # or "knotpy"
+classify_theta_curve(subgraph, node_pos_3d, method="topoly")   # or "knotpy", "yamada"
 # {'method': 'knotpy', 'name': 'T3_1', 'chirality': '-', 'polynomial': '...'}
 ```
 
 - `topoly` uses `topoly.yamada` directly; `knotpy` computes the Yamada polynomial from the topoly planar diagram and looks it up in knotpy's theta table (up to 5 crossings). `name` is `None` if the curve is not in the tables.
-- `chirality` `+` is the curve as tabulated, `-` its mirror image; both methods agree. Needs `knotpy` (and its `tqdm`/`sympy` dependencies) for the `knotpy` method.
+- `yamada` uses the [UIUC-ESDL Yamada library](https://github.com/UIUC-ESDL/Yamada) (`pip install git+https://github.com/UIUC-ESDL/Yamada`) and looks its polynomial up in `yamada_types.py` (prime curves up to 7 crossings and composites). It uses neither topoly nor knotpy, so it is an independent check. `theta_yamada.py` first reduces the curve, because the library's running time grows about 3x per crossing; diagrams that still have more than 9 crossings are reported as `raw: 'TMC'` with no name. Some mirror pairs are named as in topoly (`T4_1.1` / `T4_1.2`), where knotpy has `+T4_1` / `-T4_1`.
+- The theta search uses `yamada` when topoly and knotpy give no name; precomputation also runs it for every reported curve and lists it in the reports (`yamada_classification`).
+- `chirality` `+` is the curve as tabulated, `-` its mirror image; the methods agree. Needs `knotpy` (and its `tqdm`/`sympy` dependencies) for the `knotpy` method.
 - The Find panel searches cycle-plus-path subdivisions of the original graph, including alternative paths for the same branch vertices. It prioritizes cached knotted loops and returns curves with a nontrivial Yamada table label or a knotted constituent cycle. A trivial or unlisted Yamada label does **not** prove a curve is unknotted; such unresolved candidates are excluded and reported as a limitation.
 - The search stops after 100 results, 1,000 candidates, 1,000 cycles, or 60 seconds, whichever comes first. The time limit is checked between operations, so an individual enumeration or classification can take longer. Limit and uncertainty warnings mark the report partial and make the precomputation command exit unsuccessfully; no results do not prove that no knotted theta exists.
-- To classify the selected curve, open "Advanced", choose topoly or knotpy, and click "Classify selected theta". Successful classifications are cached by curve geometry and method; failed classifications are not cached. Precomputation uses the same search: `python precompute_cache.py 1A8E --methods theta --no-subgraphs -j 1`. Older unfiltered theta report sections are reset to not precomputed when opened; other sections and historical snapshots are preserved.
+- To classify the selected curve, open "Advanced", choose topoly, knotpy or Yamada (UIUC), and click "Classify selected theta". Successful classifications are cached by curve geometry and method; failed classifications are not cached. Precomputation uses the same search: `python precompute_cache.py 1A8E --methods theta --no-subgraphs -j 1`. Older unfiltered theta report sections are reset to not precomputed when opened; other sections and historical snapshots are preserved.
 - Tests: `python -m unittest tests.test_theta_classification`.

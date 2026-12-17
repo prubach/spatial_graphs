@@ -22,6 +22,8 @@ Yamada classification is computed by `topoly.yamada()` and the result is normali
 2. **topoly returns a label that doesn't match the naming pattern** `T<n>_<m>` — `_normalize_name()` returns `(None, None)`.
 3. **The Yamada polynomial isn't in the knotpy lookup table** (only covers up to 5 crossings) — the polynomial is computed but doesn't match any entry.
 
+When topoly and knotpy give no name (without an exception), the UIUC-ESDL Yamada library (`theta_yamada.py`) is tried as well; a nontrivial name from it counts as evidence of knotting.
+
 In all three cases the theta is still included in results *if* a knotted constituent cycle was found as backup evidence. The warning counter `unknown` tracks how many candidates fell into this state.
 
 ---

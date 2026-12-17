@@ -301,7 +301,8 @@ def create_app(G=None, title="Graph Planarity Visualization", pdbid="", is_topol
         html.Button("Classify selected theta",id="run-theta-btn",n_clicks=0,style=BTN,
                     title="Classify the displayed theta curve by its Yamada polynomial"),
         dcc.RadioItems(id="theta-method",inline=True,value="topoly",options=[
-        {"label":"topoly","value":"topoly"},{"label":"knotpy","value":"knotpy"}],labelStyle=OPT),
+        {"label":"topoly","value":"topoly"},{"label":"knotpy","value":"knotpy"},
+        {"label":"Yamada (UIUC)","value":"yamada"}],labelStyle=OPT),
         ],style=ROW),
         html.Span(id="theta-result",style={"fontSize":"13px","fontWeight":"600","color":"#2e7d32"}),
         html.Span(id="homfly-result",style={"fontSize":"13px","fontWeight":"600","color":"#1565c0"}),
@@ -761,6 +762,13 @@ def create_app(G=None, title="Graph Planarity Visualization", pdbid="", is_topol
                             evidence.append(f"knotpy: {(kpy.get('chirality') or '')}{kpy_name}")
                         elif kpy.get('polynomial'):
                             evidence.append("knotpy poly computed")
+                yam=subgraphs[idx].graph.get('yamada_classification')
+                if yam:
+                    yam_label=(yam.get('chirality') or '')+(yam.get('name') or '')
+                    if yam_label and yam_label==chirality+(yname or ''):
+                        evidence.append("Yamada (UIUC) agrees")
+                    else:
+                        evidence.append(f"Yamada (UIUC): {yam_label or 'inconclusive'}")
             elif tc_err:
                 evidence.append("Yamada classification error")
             if kc:
@@ -1448,6 +1456,8 @@ def create_app(G=None, title="Graph Planarity Visualization", pdbid="", is_topol
         result=f"Theta classification: {label} [Yamada, {tmethod}]"
         if name == 'T0_1':
             result+="; a trivial label does not prove the curve is unknotted"
+        elif res.get('raw') == 'TMC':
+            result+="; the diagram has too many crossings to evaluate"
         elif name == 'unlisted':
             result+="; unlisted curves are outside the method's classification table"
         return result

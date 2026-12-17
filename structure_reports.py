@@ -18,7 +18,7 @@ from graph_data import TopolyReduce
 
 
 VERSION = 1
-PDF_VERSION = 7
+PDF_VERSION = 8
 RETIRED_SECTION = 'k5knotcontracted'
 SECTIONS = {
     'knotted_loops': ('Knotted loops', 'All simple cycles are tested using closed-loop HOMFLY.'),
@@ -77,7 +77,8 @@ def graph_data(graph, include_coords=True):
         edges.append(item)
     result = {'nodes': nodes, 'edges': edges}
     for key in ('kind', 'sources', 'contraction', 'contraction_disagreements', 'contraction_disagreement_pairs',
-                'theta_classification', 'theta_classification_error', 'knotted_yamada', 'knotpy_classification'):
+                'theta_classification', 'theta_classification_error', 'knotted_yamada', 'knotpy_classification',
+                'yamada_classification'):
         if key in graph.graph:
             result[key] = graph.graph[key]
     if 'knotted_constituent' in graph.graph:
@@ -251,7 +252,7 @@ def _pdf_bytes(report):
             cell_style = ParagraphStyle('ThetaCell', parent=body_style, fontSize=8, leading=10,
                                         spaceAfter=0)
             hdr_style = ParagraphStyle('ThetaHdr', parent=cell_style, fontName='Helvetica-Bold')
-            COL_W = [30, 150, 225, 135]
+            COL_W = [36, 125, 169, 125, 85]
             type_counts = {}
             for entry in results:
                 g = entry['graph']
@@ -278,18 +279,26 @@ def _pdf_bytes(report):
                     kpy_text = poly if len(poly) <= 100 else poly[:97] + '…'
                 else:
                     kpy_text = '—'
+                yam = g.get('yamada_classification')
+                if yam is None:
+                    yam_text = '—'
+                elif yam.get('name'):
+                    yam_text = f"{yam.get('chirality') or ''}{yam['name']}"
+                else:
+                    yam_text = 'too many crossings' if yam.get('raw') == 'TMC' else 'unlisted'
                 kc = g.get('knotted_constituent')
                 kc_text = kc['knot'] if kc else '—'
-                key_tuple = (tc_text, kpy_text, kc_text)
+                key_tuple = (tc_text, kpy_text, yam_text, kc_text)
                 type_counts[key_tuple] = type_counts.get(key_tuple, 0) + 1
             if type_counts:
                 tbl_rows = [[Paragraph(h, hdr_style)
-                             for h in ('Count', 'Topoly', 'knotpy', 'Constituent')]]
-                for (tc_text, kpy_text, kc_text), count in sorted(
+                             for h in ('Count', 'Topoly', 'knotpy', 'Yamada (UIUC)', 'Constituent')]]
+                for (tc_text, kpy_text, yam_text, kc_text), count in sorted(
                         type_counts.items(), key=lambda x: (-x[1], x[0])):
                     tbl_rows.append([Paragraph(str(count), cell_style),
                                      Paragraph(escape(tc_text), cell_style),
                                      Paragraph(escape(kpy_text), cell_style),
+                                     Paragraph(escape(yam_text), cell_style),
                                      Paragraph(escape(kc_text), cell_style)])
                 tbl = Table(tbl_rows, colWidths=COL_W, hAlign='LEFT', repeatRows=1)
                 tbl.setStyle(TableStyle([
@@ -364,6 +373,11 @@ def _write_report(location, report, generate_pdf=True):
     _prune_old_reports(location, keep)
 
 
+# Report entry of each theta classification method; topoly is the primary one.
+_CLASSIFICATION_KEYS = {'topoly': 'theta_classification', 'knotpy': 'knotpy_classification',
+                        'yamada': 'yamada_classification'}
+
+
 def _migrate_sections(report):
     section = report['sections'].pop(RETIRED_SECTION, None)
     changed = section is not None
@@ -379,6 +393,11 @@ def _migrate_sections(report):
         changed = True
     elif theta:
         for entry in theta.get('results', []):
+            # knotpy results chosen in the app used to overwrite the topoly classification.
+            if (entry['graph'].get('theta_classification') or {}).get('method') == 'knotpy':
+                misfiled = entry['graph'].pop('theta_classification')
+                entry['graph'].setdefault('knotpy_classification', misfiled)
+                changed = True
             for view in ('original', 'simplified'):
                 an = entry.get('analysis', {}).get(view, {})
                 if an.get('status') == 'partial' and 'knotted_loops' in an and 'homfly' not in an:
@@ -467,6 +486,9 @@ def publish_found(graph, positions, params, key, subgraphs, generate_pdf=True):
             if prior:
                 matched.add(result_key)
                 entry['analysis'] = prior.get('analysis', entry['analysis'])
+                for name in ('knotpy_classification', 'yamada_classification'):
+                    if name in prior['graph']:
+                        entry['graph'].setdefault(name, prior['graph'][name])
                 if 'theta_classification' not in entry['graph'] and 'theta_classification' in prior['graph']:
                     entry['graph']['theta_classification'] = prior['graph']['theta_classification']
                     entry['graph'].pop('theta_classification_error', None)
@@ -501,8 +523,10 @@ def update_found_batch(graph, positions, params, key, updates, generate_pdf=True
             if entry is None:
                 continue
             if classification is not None:
-                entry['graph']['theta_classification'] = classification
-                entry['graph'].pop('theta_classification_error', None)
+                name = _CLASSIFICATION_KEYS[classification['method']]
+                entry['graph'][name] = classification
+                if name == 'theta_classification':
+                    entry['graph'].pop('theta_classification_error', None)
             if view is not None:
                 current = entry['analysis'].get(view, {'status': 'not_precomputed'})
                 if detail.get('status') == 'failed' and current.get('status') in ('complete', 'partial'):

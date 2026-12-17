@@ -1,14 +1,16 @@
 """Classification of spatial theta curves with the Yamada polynomial.
 
 A theta curve is a graph with two vertices of degree 3 joined by three arcs (chains of
-degree-2 nodes, possibly a single edge). Two backends are available:
+degree-2 nodes, possibly a single edge). Three backends are available:
 
 * ``topoly``: ``topoly.yamada`` identifies the curve directly (``chiral=True`` gives the handedness).
 * ``knotpy``: the diagram is built from the topoly planar diagram, its Yamada polynomial is
   computed with knotpy and looked up in the table of theta curves with up to 5 crossings.
+* ``yamada``: the UIUC-ESDL Yamada library builds the diagram and computes the polynomial, which is
+  looked up in ``yamada_types.py`` (see ``theta_yamada.py``); independent of topoly and knotpy.
 
-Both return the same dict: ``method``, ``name`` (e.g. ``T3_1``, ``None`` if not in the tables),
-``chirality`` (``'+'``, ``'-'`` or ``None`` when achiral/unknown) and ``polynomial`` (knotpy only).
+All return the same dict: ``method``, ``name`` (e.g. ``T3_1``, ``None`` if not in the tables),
+``chirality`` (``'+'``, ``'-'`` or ``None`` when achiral/unknown) and ``polynomial`` (not for topoly).
 Chirality ``+`` is the curve as listed in the knotpy table and ``-`` its mirror image.
 """
 import logging
@@ -25,7 +27,7 @@ import networkx as nx
 
 log = logging.getLogger(__name__)
 
-METHODS = ('topoly', 'knotpy')
+METHODS = ('topoly', 'knotpy', 'yamada')
 MAX_THETA_CURVES = 10000
 THETA_CACHE_VERSION = 2
 KNOTTED_THETA_SEARCH_VERSION = 2
@@ -56,7 +58,7 @@ def _save_knotted_results(path, found, idx, warnings, examined):
         d = {'nodes': [idx[n] for n in theta],
              'edges': [[idx[u], idx[v]] for u, v in theta.edges()]}
         for attr in ('theta_classification', 'theta_classification_error', 'knotted_yamada',
-                     'knotpy_classification'):
+                     'knotpy_classification', 'yamada_classification'):
             val = theta.graph.get(attr)
             if val is not None:
                 d[attr] = val
@@ -94,7 +96,7 @@ def _load_knotted_results(path, graph, nodes):
             if not is_theta_graph(theta) or any(not graph.has_edge(u, v) for u, v in theta.edges()):
                 raise ValueError("invalid theta in results cache")
             for attr in ('theta_classification', 'theta_classification_error', 'knotted_yamada',
-                         'knotpy_classification'):
+                         'knotpy_classification', 'yamada_classification'):
                 if attr in entry:
                     theta.graph[attr] = entry[attr]
             kc = entry.get('knotted_constituent')
@@ -162,6 +164,8 @@ def find_knotted_thetas(graph, positions=None, params=None, *, result_limit=MAX_
                         _updated = True
                     except Exception as _e:
                         log.warning("knotpy dual post-process failed: %s", _e)
+                if _add_yamada_classification(_theta, positions):
+                    _updated = True
             if _updated:
                 try:
                     _save_knotted_results(_results_path, _cached, _idx,
@@ -327,6 +331,11 @@ def find_knotted_thetas(graph, positions=None, params=None, *, result_limit=MAX_
                                 name = kpy_name
                     except Exception as e:
                         log.warning("knotpy classification failed: %s", e)
+                if name is None and not theta.graph.get('theta_classification_error'):
+                    if _add_yamada_classification(theta, positions):
+                        yam_name = theta.graph['yamada_classification'].get('name')
+                        if yam_name and yam_name != 'T0_1':
+                            name = yam_name
                 witness = cycle
                 if not knot and (not name or name == 'T0_1') and time.monotonic() < deadline:
                     for _constituent in nx.simple_cycles(theta):
@@ -342,15 +351,16 @@ def find_knotted_thetas(graph, positions=None, params=None, *, result_limit=MAX_
                 if knot:
                     theta.graph['knotted_constituent'] = {'nodes': list(witness), 'knot': knot}
                 if name and name != 'T0_1':
-                    tc = theta.graph.get('theta_classification')
-                    kc = theta.graph.get('knotpy_classification')
-                    _src = (tc if tc and tc.get('name') and tc['name'] != 'T0_1'
-                            else kc if kc and kc.get('name') and kc['name'] != 'T0_1' else None)
+                    _src = next((c for c in map(theta.graph.get, (
+                        'theta_classification', 'knotpy_classification', 'yamada_classification'))
+                        if c and c.get('name') and c['name'] != 'T0_1'), None)
                     if _src:
                         theta.graph['knotted_yamada'] = dict(_src)
                 if name is None:
                     unknown += 1
                 if knot or (name and name != 'T0_1'):
+                    if dual:  # compare reported curves only; the others are discarded anyway
+                        _add_yamada_classification(theta, positions)
                     found.append(theta)
                     if len(found) >= result_limit:
                         reason = f"result limit ({result_limit}) reached"
@@ -413,6 +423,18 @@ def find_knotted_thetas(graph, positions=None, params=None, *, result_limit=MAX_
         except Exception as e:
             log.warning("Failed to save knotted theta results cache: %s", e)
     return KnottedThetaResults(found, warnings, examined)
+
+
+def _add_yamada_classification(theta, positions):
+    """Attach the UIUC-ESDL Yamada result to `theta`; return True if it was added."""
+    if 'yamada_classification' in theta.graph:
+        return False
+    try:
+        theta.graph['yamada_classification'] = cached_theta_classification(theta, positions, method='yamada')
+        return True
+    except Exception as e:
+        log.warning("Yamada library classification failed: %s", e)
+        return False
 
 
 def is_theta_graph(graph):
@@ -648,6 +670,17 @@ def _classify_knotpy(arcs):
     return {'method': 'knotpy', 'name': name, 'chirality': chirality, 'polynomial': str(poly)}
 
 
+def _classify_yamada(arcs):
+    import theta_yamada
+    label, polynomial = theta_yamada.identify([[p[1:] for p in arc] for arc in arcs])
+    name, chirality = _normalize_name(label)
+    return {'method': 'yamada', 'name': name, 'chirality': chirality, 'polynomial': polynomial, 'raw': label}
+
+
+def _classify(arcs, method):
+    return {'topoly': _classify_topoly, 'knotpy': _classify_knotpy, 'yamada': _classify_yamada}[method](arcs)
+
+
 def classify_theta_curve(subgraph, node_pos_3d=None, method='topoly'):
     """Classify a spatial theta curve by its Yamada polynomial.
 
@@ -659,7 +692,7 @@ def classify_theta_curve(subgraph, node_pos_3d=None, method='topoly'):
     if not is_theta_graph(subgraph):
         raise ValueError("Not a theta graph: need two degree-3 nodes joined by three arcs")
     arcs = _topoly_arcs(subgraph, node_pos_3d)
-    return _classify_topoly(arcs) if method == 'topoly' else _classify_knotpy(arcs)
+    return _classify(arcs, method)
 
 
 def cached_theta_classification(subgraph, node_pos_3d=None, method='topoly'):
@@ -677,6 +710,6 @@ def cached_theta_classification(subgraph, node_pos_3d=None, method='topoly'):
         return result
     if result is not None:
         log.warning("Invalid theta classification cache for key %s; recomputing", key[:16])
-    result = _classify_topoly(arcs) if method == 'topoly' else _classify_knotpy(arcs)
+    result = _classify(arcs, method)
     ga._theta_db_write(key, result)
     return result

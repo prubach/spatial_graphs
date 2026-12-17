@@ -1,15 +1,20 @@
 import random
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
 import networkx as nx
 
 import theta_classification as tc
+import theta_yamada
 import graph_algorithms as ga
 import precompute_cache
+import structure_reports
 from dash_graphs import create_app
 
 
@@ -78,6 +83,67 @@ class ThetaClassificationTest(unittest.TestCase):
         self.assertEqual(res['name'], 'T3_1')
 
 
+class YamadaLibraryTest(unittest.TestCase):
+    """The UIUC-ESDL Yamada backend, compared with topoly (knotpy is not needed)."""
+    def setUp(self):
+        try:
+            theta_yamada._library()
+        except ImportError as e:
+            self.skipTest(str(e))
+
+    @staticmethod
+    def label(graph, method):
+        result = tc.classify_theta_curve(graph, method=method)
+        return result['name'], result['chirality']
+
+    def test_agrees_with_topoly_including_mirror_images(self):
+        names = set()
+        for seed in (5, 14, 23, 27, 32, 36, 39, 48):
+            for mirror in (False, True):
+                graph = random_theta(seed, 3, mirror=mirror)
+                label = self.label(graph, 'yamada')
+                self.assertEqual(label, self.label(graph, 'topoly'), (seed, mirror))
+                names.add(label)
+        self.assertTrue({('T0_1', None), ('T3_1', '+'), ('T3_1', '-'), ('T5_2', '+'), ('T5_2', '-')} <= names)
+
+    def test_mirror_pair_without_sign(self):
+        with patch.object(theta_yamada, 'MAX_CROSSINGS', 7):
+            names = {self.label(random_theta(56, 3, mirror=mirror), 'yamada')[0] for mirror in (False, True)}
+        self.assertEqual(names, {'T4_1.1', 'T4_1.2'})
+
+    def test_library_diagrams_of_single_edges_and_planar_curves(self):
+        graph = nx.Graph()
+        for node, coords in {'u': (0, 0, 0), 'v': (4, 0, 0), 'a': (2, 2, 0), 'b': (2, -2, 0)}.items():
+            graph.add_node(node, coords=coords)
+        graph.add_edges_from(('uv', 'ua', 'av', 'ub', 'bv'))
+        self.assertEqual(self.label(graph, 'yamada'), ('T0_1', None))
+
+    def test_reduction_keeps_threaded_strand(self):
+        loop = [(0, 0, 0), (1, 2, 0), (2, 0, 0)]
+        away = [(0, 0, 0), (1, -3, 1), (2, 0, 0)]
+        through = [(0, 0, 0), (-1, 1, 3), (1, 1, 1), (1, 1, -1), (3, 1, -3), (2, 0, 0)]
+        self.assertEqual(len(theta_yamada.reduce_arcs([loop, away, through])[0]), 3)
+        self.assertEqual(len(theta_yamada.reduce_arcs([loop, away, [loop[0], (1, 0, 5), loop[2]]])[0]), 2)
+
+    def test_too_many_crossings_is_not_evaluated(self):
+        with patch.object(theta_yamada, 'MAX_CROSSINGS', 2):
+            result = tc.classify_theta_curve(random_theta(23, 3), method='yamada')
+        self.assertEqual((result['name'], result['polynomial'], result['raw']), (None, None, 'TMC'))
+
+    def test_worker_threads(self):
+        graphs = [random_theta(seed, 3) for seed in (23, 27, 32, 14)] * 2
+        with ThreadPoolExecutor(4) as pool:
+            results = list(pool.map(lambda g: self.label(g, 'yamada'), graphs))
+        self.assertEqual(results, [('T3_1', '-'), ('T3_1', '+'), ('T3_1', '+'), ('T0_1', None)] * 2)
+
+    def test_import_keeps_matplotlib_backend(self):
+        code = ("import matplotlib; matplotlib.use('agg'); import theta_yamada; theta_yamada._library(); "
+                "assert matplotlib.get_backend().lower() == 'agg'")
+        env = {k: v for k, v in os.environ.items() if k not in ('DISPLAY', 'WAYLAND_DISPLAY')}
+        subprocess.run([sys.executable, '-c', code], check=True, env=env,
+                       cwd=os.path.dirname(os.path.abspath(tc.__file__)))
+
+
 class KnottedThetaSearchTest(unittest.TestCase):
     def setUp(self):
         self.cache = tempfile.TemporaryDirectory()
@@ -129,6 +195,24 @@ class KnottedThetaSearchTest(unittest.TestCase):
         self.assertEqual(results, [])
         self.assertTrue(any('inconclusive Yamada' in warning for warning in results.warnings))
         self.assertTrue(any('inconclusive HOMFLY' in warning for warning in results.warnings))
+
+    def test_yamada_library_is_fallback_and_comparison(self):
+        graph = self.graph()
+        calls = []
+        def classify(theta, positions, method):
+            calls.append(method)
+            return dict(self.classification('T3_1' if method == 'yamada' else None), method=method)
+        with patch.object(ga, '_isolated_homfly', return_value={'0_1': 1.0}), \
+             patch.object(tc, 'cached_theta_classification', side_effect=classify):
+            results = tc.find_knotted_thetas(graph)
+            self.assertEqual(len(results), 4)
+            self.assertEqual(calls, ['topoly', 'knotpy', 'yamada'] * 4)
+            for theta in results:
+                self.assertEqual(theta.graph['knotted_yamada']['method'], 'yamada')
+            calls.clear()
+            cached = tc.find_knotted_thetas(graph, dual=True)
+            self.assertEqual(calls, [])
+            self.assertEqual([t.graph['yamada_classification']['name'] for t in cached], ['T3_1'] * 4)
 
     def test_limits_and_deadline_after_classification(self):
         graph = self.graph()
@@ -259,6 +343,9 @@ class ThetaSearchUITest(unittest.TestCase):
             classification = self.call(app, 'theta-result.children', values, 'run-theta-btn.n_clicks')
             self.assertIn('Theta classification', classification['theta-result']['children'])
             self.assertIn('T0_1', classification['theta-result']['children'])
+            classification = self.call(app, 'theta-result.children', dict(values, **{'theta-method': 'yamada'}),
+                                       'run-theta-btn.n_clicks')
+            self.assertIn('T0_1 [Yamada, yamada]', classification['theta-result']['children'])
             self.assertEqual(self.call(app, 'theta-result.children', values,
                                        'subgraph-index.data')['theta-result']['children'], '')
             values['export-sub-btn'] = 1
@@ -328,6 +415,61 @@ class ThetaSearchUITest(unittest.TestCase):
             result = self.call(app, 'find-message.children', values, 'theta-search-poll.n_intervals')
         self.assertIn('bad geometry', result['find-message']['children'])
         self.assertTrue(result['theta-search-poll']['disabled'])
+
+
+class ThetaReportTest(unittest.TestCase):
+    """Each method's classification is stored separately in the structure report."""
+    params = {'pdbid': '1TST', 'chain': 'A', 'source': 'simplified'}
+
+    def setUp(self):
+        cache = tempfile.TemporaryDirectory()
+        self.addCleanup(cache.cleanup)
+        patcher = patch.object(ga, 'KNOT_CACHE_DIR', cache.name)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.graph = random_theta(23, 3)
+        self.results = {m: {'method': m, 'name': name, 'chirality': '-', 'polynomial': None}
+                        for m, name in (('topoly', 'T3_1'), ('knotpy', 'T4_1'), ('yamada', 'T5_2'))}
+
+    def publish(self, **attributes):
+        theta = self.graph.copy()
+        theta.graph.update(attributes)
+        structure_reports.publish_found(self.graph, None, self.params, 'theta',
+                                        tc.KnottedThetaResults([theta]), generate_pdf=False)
+
+    def classify(self, method):
+        structure_reports.update_found(self.graph, None, self.params, 'theta', self.graph,
+                                       classification=self.results[method])
+
+    def entry(self):
+        report = structure_reports.load_report(self.graph, None, self.params)
+        return report['sections']['theta']['results'][0]['graph']
+
+    def assert_separate(self):
+        for method, key in (('topoly', 'theta_classification'), ('knotpy', 'knotpy_classification'),
+                            ('yamada', 'yamada_classification')):
+            self.assertEqual(self.entry()[key], self.results[method])
+
+    def test_methods_do_not_overwrite_each_other(self):
+        self.publish()
+        for method in ('topoly', 'knotpy', 'yamada'):
+            self.classify(method)
+        self.assert_separate()
+        self.publish(theta_classification=self.results['topoly'])
+        self.assert_separate()
+
+    def test_only_topoly_result_clears_topoly_error(self):
+        self.publish(theta_classification_error='failed')
+        self.classify('knotpy')
+        self.assertEqual(self.entry()['theta_classification_error'], 'failed')
+        self.classify('topoly')
+        self.assertNotIn('theta_classification_error', self.entry())
+
+    def test_misfiled_knotpy_result_is_moved(self):
+        self.publish(theta_classification=self.results['knotpy'])
+        self.assertTrue(structure_reports.refresh_pdf(self.graph, None, self.params))
+        self.assertNotIn('theta_classification', self.entry())
+        self.assertEqual(self.entry()['knotpy_classification'], self.results['knotpy'])
 
 
 class ThetaCacheTest(unittest.TestCase):
