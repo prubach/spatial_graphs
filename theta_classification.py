@@ -211,7 +211,7 @@ def find_knotted_thetas(graph, positions=None, params=None, *, result_limit=MAX_
     examined, cycles_examined, unknown, unproven, uncertain_cycles = 0, 0, 0, 0, 0
     reason = None
     _pending = {}  # key -> Future[homfly_result] for pre-submitted HOMFLY computations
-    _pool = ThreadPoolExecutor(max_workers=os.cpu_count() or 1)
+    _pool = ThreadPoolExecutor(max_workers=max(1, (os.cpu_count() or 2) - 2))
 
     def cycle_key(cycle):
         return frozenset(frozenset((u, v)) for u, v in zip(cycle, cycle[1:] + cycle[:1]))

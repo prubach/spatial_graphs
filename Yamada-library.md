@@ -36,3 +36,6 @@ I had to work around two things in the library:
 - **Missing packages:** `knotpy` and `reportlab` aren't installed in your `sage` environment, so the knotpy option and PDF reports fail there. I tested them with temporary copies outside the environment.
 - **Naming:** some mirror pairs follow topoly's names, so `T4_1.1` here is `+T4_1` in knotpy.
 - **Existing quirk:** clicking "Classify" with knotpy saves its result in the report's Topoly column. I avoided this for the new method but left knotpy as it was.
+
+
+python -m pip wheel /pol/dev/ilbsm/Yamada/

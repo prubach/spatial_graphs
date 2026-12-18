@@ -234,7 +234,7 @@ def create_app(G=None, title="Graph Planarity Visualization", pdbid="", is_topol
                         title="Original K_5 minor models containing knotted loops; no contracted embedding is classified"),
             html.Button("Knotted theta curves",id="find-theta-btn",n_clicks=0,style=BTN_PRIMARY,
                         title="Search for knotted theta subdivisions in the whole graph"),
-            dcc.Interval(id="theta-search-poll",interval=1000,disabled=True),
+            dcc.Interval(id="theta-search-poll",interval=2500,disabled=True),
             dcc.RadioItems(id="k5-representation",inline=True,value="legacy",options=[
                 {"label":"Contracted K_5 (unverified topology)","value":"contracted"},
                 {"label":"Original minor model","value":"legacy"}],labelStyle=OPT),

@@ -1363,7 +1363,7 @@ def _find_knotted_loops(graph, node_pos_3d=None, tries=500, workers=None, analyz
             return None
         return dict(nodes=loop_nodes, knot=verdict[0], prob=verdict[1], unknot_prob=verdict[2], **comparison)
 
-    n_workers = workers or (os.cpu_count() or 1)
+    n_workers = workers or max(1, (os.cpu_count() or 2) - 2)
     max_pending = n_workers * 4
 
     cycle_iter = (
