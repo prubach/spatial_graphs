@@ -579,7 +579,7 @@ def find_knotted_k33_subgraphs(graph, node_pos_3d=None, params=None, limit=100):
     _log(f'Knotted K_3,3 search: {len(loops)} knotted loops to expand')
     # per-loop results are stored so an interrupted search resumes where it stopped
     path = _knot_cache_path(graph, node_pos_3d, 500, kind='k33knot', params=params)
-    stored = (_read_json(path) or {}).get('loops', {})
+    stored = (_cache_read(path) or {}).get('loops', {})
     by_str = {str(n): n for n in graph.nodes()}
     for i, lp in enumerate(loops):
         key = ','.join(sorted(str(n) for n in lp['nodes']))
@@ -590,7 +590,7 @@ def find_knotted_k33_subgraphs(graph, node_pos_3d=None, params=None, limit=100):
         else:
             subs = enumerate_k33_subdivisions(graph, must_contain=loop_edges(lp['nodes']))
             stored[key] = [[[str(u), str(v)] for u, v in sg.edges()] for sg in subs]
-            _write_json(path, dict(params=dict(params or {}, kind='k33knot'), loops=stored))
+            _cache_write(path, dict(params=dict(params or {}, kind='k33knot'), loops=stored))
         _log(f'Knotted K_3,3 search: loop {i + 1}/{len(loops)} ({len(lp["nodes"])} nodes) -> {len(subs)} K_3,3 subdivisions')
         for sg in subs:
             ek = frozenset(frozenset(e) for e in sg.edges())
@@ -737,7 +737,7 @@ def find_knotted_k5_minors(graph, node_pos_3d=None, params=None, max_results=Non
     found = {}
     # per-loop results (also empty ones) are stored so the search is not repeated
     path = _knot_cache_path(graph, node_pos_3d, 500, kind='k5knot', params=params)
-    stored = (_read_json(path) or {}).get('loops', {})
+    stored = (_cache_read(path) or {}).get('loops', {})
     by_str = {str(n): n for n in graph.nodes()}
     try:
         for i, lp in enumerate(loops):
@@ -747,7 +747,7 @@ def find_knotted_k5_minors(graph, node_pos_3d=None, params=None, max_results=Non
             else:
                 models = enumerate_k5_minors(graph, must_contain=loop_edges(lp['nodes']), deadline=deadline)
                 stored[key] = [[[str(u), str(v)] for u, v in m.edges()] for m in models]
-                _write_json(path, dict(params=dict(params or {}, kind='k5knot'), loops=stored))
+                _cache_write(path, dict(params=dict(params or {}, kind='k5knot'), loops=stored))
             _log(f'Knotted K_5 search: loop {i + 1}/{len(loops)} ({len(lp["nodes"])} nodes) -> {len(models)} K_5 minors')
             for model in models:
                 ek = frozenset(frozenset(e) for e in model.edges())
@@ -1122,6 +1122,208 @@ def _theta_db_migrate():
         except OSError:
             pass
     return migrated
+# --- Per-structure SQLite cache (replaces per-graph JSON files) ---
+
+_struct_db_local = threading.local()
+
+def _struct_db(pdbid):
+    """Return a per-thread SQLite connection to knot_cache/{pdbid}/{pdbid}.db (WAL mode)."""
+    import sqlite3, atexit
+    conns = getattr(_struct_db_local, 'conns', None)
+    if conns is None:
+        _struct_db_local.conns = {}
+        conns = _struct_db_local.conns
+    if pdbid not in conns:
+        db_dir = os.path.join(KNOT_CACHE_DIR, pdbid)
+        os.makedirs(db_dir, exist_ok=True)
+        db_path = os.path.join(db_dir, f'{pdbid}.db')
+        conn = sqlite3.connect(db_path, timeout=30, check_same_thread=False)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS results (
+                cache_key    TEXT PRIMARY KEY,
+                chain        TEXT NOT NULL DEFAULT '',
+                source       TEXT NOT NULL DEFAULT '',
+                within_type  TEXT NOT NULL DEFAULT '',
+                subgraph_idx INTEGER,
+                nodes_count  INTEGER NOT NULL DEFAULT 0,
+                knotted      INTEGER NOT NULL DEFAULT 0,
+                computed_at  REAL NOT NULL DEFAULT 0,
+                data_json    TEXT NOT NULL
+            )
+        """)
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_within ON results(chain, source, within_type, subgraph_idx)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_knotted ON results(within_type, knotted) WHERE knotted=1"
+        )
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS partials (
+                cache_key     TEXT PRIMARY KEY,
+                chain         TEXT NOT NULL DEFAULT '',
+                within_type   TEXT NOT NULL DEFAULT '',
+                subgraph_idx  INTEGER,
+                analyzed_json TEXT NOT NULL,
+                updated_at    REAL NOT NULL DEFAULT 0,
+                pid           INTEGER
+            )
+        """)
+        conn.commit()
+        atexit.register(conn.close)
+        conns[pdbid] = conn
+    return conns[pdbid]
+
+def _parse_cache_path(path):
+    """Parse a path produced by _knot_cache_path into structured metadata.
+    Returns a dict: pdbid, chain, source, within_type, subgraph_idx, nodes_count, cache_key."""
+    stem = os.path.splitext(os.path.basename(path))[0]
+    parts = stem.split('_')
+    if len(parts) != 7:
+        return dict(pdbid=None, chain='', source='', within_type='',
+                    subgraph_idx=None, nodes_count=0, cache_key=stem)
+    pdbid, chain, source, within_type = parts[0], parts[1], parts[2], parts[3]
+    idx_str, nodes_str = parts[4], parts[5]
+    subgraph_idx = None if idx_str == '-' else (int(idx_str) if idx_str.lstrip('-').isdigit() else None)
+    nodes_count = int(nodes_str[:-1]) if nodes_str.endswith('n') and nodes_str[:-1].isdigit() else 0
+    return dict(pdbid=pdbid, chain=chain, source=source, within_type=within_type,
+                subgraph_idx=subgraph_idx, nodes_count=nodes_count, cache_key=stem)
+
+def _knotted_from_data(data):
+    """Compute the knotted flag for the results table from a cache data dict."""
+    loops = data.get('loops')
+    if isinstance(loops, list):
+        return int(bool(loops))
+    if isinstance(loops, dict):
+        return int(any(bool(v) for v in loops.values()))
+    knot_type = data.get('knot_type')
+    return int(knot_type not in ('0_1',)) if knot_type is not None else 0
+
+def _cache_write_raw(info, data):
+    """Write a data dict into the per-structure DB (raises on failure)."""
+    import json as _j, time as _t
+    pdbid = info.get('pdbid')
+    if not pdbid:
+        raise ValueError('No pdbid in cache path info')
+    db = _struct_db(pdbid)
+    db.execute("""
+        INSERT OR REPLACE INTO results
+        (cache_key, chain, source, within_type, subgraph_idx, nodes_count, knotted, computed_at, data_json)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    """, (
+        info['cache_key'],
+        info.get('chain') or '',
+        info.get('source') or '',
+        info.get('within_type') or '',
+        info.get('subgraph_idx'),
+        info.get('nodes_count') or 0,
+        _knotted_from_data(data),
+        _t.time(),
+        _j.dumps(data, separators=(',', ':'), allow_nan=False),
+    ))
+    db.commit()
+
+def _cache_read(path):
+    """Read a cache entry from the per-structure DB; lazily migrates a JSON hit into the DB.
+    Returns the deserialized dict or None on a cache miss."""
+    import json as _j
+    info = _parse_cache_path(path)
+    pdbid = info.get('pdbid')
+    if pdbid:
+        try:
+            row = _struct_db(pdbid).execute(
+                "SELECT data_json FROM results WHERE cache_key=?", (info['cache_key'],)
+            ).fetchone()
+            if row:
+                return _j.loads(row[0])
+        except Exception:
+            pass
+    data = _read_json(path)
+    if data is not None and pdbid:
+        try:
+            _cache_write_raw(info, data)
+            os.remove(path)
+        except Exception:
+            pass
+    return data
+
+def _cache_write(path, data):
+    """Write a cache entry to the per-structure DB (logs a warning on failure)."""
+    info = _parse_cache_path(path)
+    try:
+        _cache_write_raw(info, data)
+    except Exception as e:
+        logging.warning('Could not write cache for %s: %s', info.get('cache_key', path), e)
+
+def _partial_read(partial_path):
+    """Read partial analysis state from the per-structure DB, falling back to the JSON file."""
+    import json as _j
+    stem = os.path.basename(partial_path)
+    if stem.endswith('.partial.json'):
+        stem = stem[:-len('.partial.json')]
+    info = _parse_cache_path(os.path.join(os.path.dirname(partial_path), stem + '.json'))
+    pdbid = info.get('pdbid')
+    if pdbid:
+        try:
+            row = _struct_db(pdbid).execute(
+                "SELECT analyzed_json FROM partials WHERE cache_key=?", (info['cache_key'],)
+            ).fetchone()
+            if row:
+                return _j.loads(row[0])
+        except Exception:
+            pass
+    return _read_json(partial_path)
+
+def _partial_write(partial_path, data):
+    """Write partial analysis state to the per-structure DB."""
+    import json as _j, time as _t
+    stem = os.path.basename(partial_path)
+    if stem.endswith('.partial.json'):
+        stem = stem[:-len('.partial.json')]
+    info = _parse_cache_path(os.path.join(os.path.dirname(partial_path), stem + '.json'))
+    pdbid = info.get('pdbid')
+    if not pdbid:
+        _write_json(partial_path, data)
+        return
+    try:
+        db = _struct_db(pdbid)
+        db.execute("""
+            INSERT OR REPLACE INTO partials
+            (cache_key, chain, within_type, subgraph_idx, analyzed_json, updated_at, pid)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+        """, (
+            info['cache_key'],
+            info.get('chain') or '',
+            info.get('within_type') or '',
+            info.get('subgraph_idx'),
+            _j.dumps(data, separators=(',', ':'), allow_nan=False),
+            _t.time(),
+            os.getpid(),
+        ))
+        db.commit()
+    except Exception as e:
+        logging.warning('Could not write partial cache for %s: %s', info.get('cache_key', partial_path), e)
+
+def _partial_delete(partial_path):
+    """Remove partial analysis state from the DB and any legacy JSON file."""
+    stem = os.path.basename(partial_path)
+    if stem.endswith('.partial.json'):
+        stem = stem[:-len('.partial.json')]
+    info = _parse_cache_path(os.path.join(os.path.dirname(partial_path), stem + '.json'))
+    pdbid = info.get('pdbid')
+    if pdbid:
+        try:
+            db = _struct_db(pdbid)
+            db.execute("DELETE FROM partials WHERE cache_key=?", (info['cache_key'],))
+            db.commit()
+        except Exception:
+            pass
+    try:
+        os.remove(partial_path)
+    except OSError:
+        pass
+
 def _knot_cache_path(graph, node_pos_3d, tries, kind='', params=None):
     """Cache file path: <pdbid>/<pdbid>_<chain>_<source>_<within>_<subgraph index>_<nodes>n_<hash>.json.
     The hash covers the graph's edges, node coordinates and the HOMFLY settings, so graphs that
@@ -1203,28 +1405,27 @@ def loop_edges(nodes):
         nodes = nodes[:-1]
     return {frozenset((nodes[i], nodes[(i + 1) % len(nodes)])) for i in range(len(nodes))}
 def find_knotted_loops(graph, node_pos_3d=None, tries=500, workers=None, params=None, max_knotted=None):
-    """Cached wrapper around _find_knotted_loops; results are stored as JSON files in KNOT_CACHE_DIR
+    """Cached wrapper around _find_knotted_loops; results are stored in a per-structure SQLite DB
     together with the `params` (PDB ID, source, reduction, numbering, ...) they were computed for, the
     nodes of the analyzed graph and every loop that was analyzed, also those without a knot."""
-    import json
     path = _knot_cache_path(graph, node_pos_3d, tries, params=params)
     by_str = {str(n): n for n in graph.nodes()}
-    try:
-        with open(path) as f:
-            data = json.load(f)
-        loops = data['loops']
-        if graph.graph.get('strict_homfly'):
-            graph.graph['contraction_disagreements'] = data['contraction_disagreements']
-            graph.graph['contraction_disagreement_pairs'] = data['contraction_disagreement_pairs']
-        for lp in loops:
-            lp['nodes'] = [by_str[n] for n in lp['nodes']]
-        return loops
-    except (OSError, ValueError, KeyError, TypeError):
-        pass
+    data = _cache_read(path)
+    if data is not None:
+        try:
+            loops = data['loops']
+            if graph.graph.get('strict_homfly'):
+                graph.graph['contraction_disagreements'] = data['contraction_disagreements']
+                graph.graph['contraction_disagreement_pairs'] = data['contraction_disagreement_pairs']
+            for lp in loops:
+                lp['nodes'] = [by_str[n] for n in lp['nodes']]
+            return loops
+        except (KeyError, TypeError):
+            pass
     analyzed = []
+    partial_path = path[:-len('.json')] + '.partial.json'
     loops = _find_knotted_loops(graph, node_pos_3d, tries, workers, analyzed=analyzed,
-                                partial_path=path[:-len('.json')] + '.partial.json',
-                                max_knotted=max_knotted)
+                                partial_path=partial_path, max_knotted=max_knotted)
     disagreements = sum(a.get('source_comparison') == 'different' for a in analyzed)
     if graph.graph.get('strict_homfly'):
         graph.graph['contraction_disagreements'] = disagreements
@@ -1232,52 +1433,37 @@ def find_knotted_loops(graph, node_pos_3d=None, tries=500, workers=None, params=
             (a['source_knot'], a['contracted_knot']) for a in analyzed
             if a.get('source_comparison') == 'different'
         })
-    try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp = f'{path}.{os.getpid()}.tmp'
-        with open(tmp, 'w') as f:
-            json.dump(dict(params=dict(params or {}, tries=tries, nodes=graph.number_of_nodes(),
-                                       edges=graph.number_of_edges()),
-                           nodes=[str(n) for n in graph.nodes()],
-                           contraction_disagreements=disagreements,
-                           contraction_disagreement_pairs=graph.graph.get('contraction_disagreement_pairs', []),
-                           loops=[{**lp, 'nodes': [str(n) for n in lp['nodes']]} for lp in loops],
-                           loops_analyzed=[{**a, 'nodes': [str(n) for n in a['nodes']]} for a in analyzed]),
-                      f, indent=1)
-        os.replace(tmp, path)
-        try:
-            os.remove(path[:-len('.json')] + '.partial.json')
-        except OSError:
-            pass
-    except OSError:
-        logging.warning('Could not write knot cache %s', path)
+    _cache_write(path, dict(
+        params=dict(params or {}, tries=tries, nodes=graph.number_of_nodes(),
+                    edges=graph.number_of_edges()),
+        nodes=[str(n) for n in graph.nodes()],
+        contraction_disagreements=disagreements,
+        contraction_disagreement_pairs=graph.graph.get('contraction_disagreement_pairs', []),
+        loops=[{**lp, 'nodes': [str(n) for n in lp['nodes']]} for lp in loops],
+        loops_analyzed=[{**a, 'nodes': [str(n) for n in a['nodes']]} for a in analyzed],
+    ))
+    _partial_delete(partial_path)
     return loops
 def cached_subgraph_homfly(subgraph, node_pos_3d=None, tries=500, params=None):
     """File-cached test_obstruction_knot_homfly; failed/timed-out runs (knot_type None) are not cached."""
     if subgraph.graph.get('strict_homfly'):
         loops = find_knotted_loops(subgraph, node_pos_3d, tries=tries, params=params)
         return (loops[0]['knot'], loops[0]['prob']) if loops else ('0_1', 1.0)
-    import json
     path = _knot_cache_path(subgraph, node_pos_3d, tries, kind='subgraph', params=params)
-    try:
-        with open(path) as f:
-            data = json.load(f)
-        return data['knot_type'], data['prob']
-    except (OSError, ValueError, KeyError):
-        pass
+    data = _cache_read(path)
+    if data is not None:
+        try:
+            return data['knot_type'], data['prob']
+        except (KeyError, TypeError):
+            pass
     knot_type, prob = test_obstruction_knot_homfly(subgraph, node_pos_3d, tries=tries)
     if knot_type is not None:
-        try:
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            tmp = f'{path}.{os.getpid()}.tmp'
-            with open(tmp, 'w') as f:
-                json.dump(dict(params=dict(params or {}, tries=tries, nodes=subgraph.number_of_nodes(),
-                                           edges=subgraph.number_of_edges()),
-                               nodes=[str(n) for n in subgraph.nodes()],
-                               knot_type=knot_type, prob=prob), f, indent=1)
-            os.replace(tmp, path)
-        except OSError:
-            logging.warning('Could not write HOMFLY cache %s', path)
+        _cache_write(path, dict(
+            params=dict(params or {}, tries=tries, nodes=subgraph.number_of_nodes(),
+                        edges=subgraph.number_of_edges()),
+            nodes=[str(n) for n in subgraph.nodes()],
+            knot_type=knot_type, prob=prob,
+        ))
     return knot_type, prob
 def _node_coords(graph, n, node_pos_3d):
     c = graph.nodes[n].get('coords')
@@ -1312,7 +1498,7 @@ def _find_knotted_loops(graph, node_pos_3d=None, tries=500, workers=None, analyz
         return []
     import time
     t0 = time.time()
-    partial = (_read_json(partial_path) or {}) if partial_path else {}
+    partial = (_partial_read(partial_path) or {}) if partial_path else {}
     entries = list(partial.get('analyzed', []))
 
     def loop_key(names):
@@ -1358,7 +1544,7 @@ def _find_knotted_loops(graph, node_pos_3d=None, tries=500, workers=None, analyz
                  f'({len(found)} knotted, {now - t0:.0f}s elapsed)')
         if partial_path and now - progress['last_save'] > 30:
             progress['last_save'] = now
-            _write_json(partial_path, dict(analyzed=entries))
+            _partial_write(partial_path, dict(analyzed=entries))
         if verdict is None:
             return None
         return dict(nodes=loop_nodes, knot=verdict[0], prob=verdict[1], unknot_prob=verdict[2], **comparison)

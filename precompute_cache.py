@@ -18,7 +18,7 @@ import sys
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 
 from graph_algorithms import (
-    _checked_homfly_label, _knot_cache_path, _read_json, cached_subgraph_homfly, expand_k5_embedding, find_k5_minors,
+    _cache_read, _checked_homfly_label, _knot_cache_path, cached_subgraph_homfly, expand_k5_embedding, find_k5_minors,
     find_knotted_k5_minors, find_knotted_loops, find_obstructions, simplify_subgraph_topoly, _log,
 )
 from graph_data import TopolyReduce, list_data_pdbids, load_graph_by_id, split_pdbid_chain
@@ -51,7 +51,7 @@ _STATE = {}
 
 def _validated_loops(graph, positions, params):
     loops = find_knotted_loops(graph, positions, tries=500, params=params)
-    cache = _read_json(_knot_cache_path(graph, positions, 500, params=params))
+    cache = _cache_read(_knot_cache_path(graph, positions, 500, params=params))
     if not isinstance(cache, dict) or not isinstance(cache.get('loops_analyzed'), list):
         raise RuntimeError('Completed loop analysis is unavailable in the cache')
     for entry in cache['loops_analyzed']:
