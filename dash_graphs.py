@@ -408,17 +408,20 @@ def create_app(G=None, title="Graph Planarity Visualization", pdbid="", is_topol
             report=structure_reports.load_report(graph,positions,params)
             if report is None or not any(s['status'] in ('complete','partial') for s in report['sections'].values()):
                 return no_update,"No matching report."
-            ext='json' if ctx.triggered_id=='report-json-btn' else 'pdf'
-            if ext=='json':
+            if ctx.triggered_id=='report-json-btn':
                 path=structure_reports.report_json_path(graph,positions,params)
+                if path is None:
+                    return no_update,"Report file is not available; run precomputation or refresh reports."
+                ext='json.gz' if path.endswith('.gz') else 'json'
             else:
                 paths=structure_reports.report_paths(graph,positions,params)
                 if paths is None:
                     structure_reports.refresh_pdf(graph,positions,params)
                     paths=structure_reports.report_paths(graph,positions,params)
                 path=paths['pdf'] if paths else None
-            if path is None:
-                return no_update,"Report file is not available; run precomputation or refresh reports."
+                if path is None:
+                    return no_update,"Report file is not available; run precomputation or refresh reports."
+                ext='pdf'
             filename=f"{params['pdbid']}_{params['chain']}_report.{ext}"
             return dcc.send_file(path,filename=filename),""
         except (OSError,ValueError,KeyError,TypeError) as e:
@@ -431,7 +434,7 @@ def create_app(G=None, title="Graph Planarity Visualization", pdbid="", is_topol
     @app.callback(Output("title-text","children"),Output("edge-color-attr","options"),
     Output("edge-color-attr","value"),Output("mode","value"),
     Output("subgraph-index","data",allow_duplicate=True),Output("graph-version","data"),
-    Output("report-error","children",allow_duplicate=True),
+    Output("report-error","children",allow_duplicate=True),Output("find-message","children",allow_duplicate=True),
     Input("load-btn","n_clicks"),Input("pdbid-input","value"),Input("merge-residues","value"),
     State("pdbid-input","value"),State("source-type","value"),State("topoly-reduce","value"),State("topoly-numbering","value"),
     State("graph-version","data"),State("obstruction-method","value"),
@@ -442,14 +445,14 @@ def create_app(G=None, title="Graph Planarity Visualization", pdbid="", is_topol
         try:
             g,tit=load_graph_by_id(pdbid_value,source_type=="topoly",reduce_value,numbering,bool(merge))
         except Exception as e:
-            return no_update,no_update,no_update,no_update,no_update,no_update,f"Structure load failed: {e}"
+            return no_update,no_update,no_update,no_update,no_update,no_update,f"Structure load failed: {e}",""
         print(f'nodes: {sorted(g.nodes())}')
         print(f'edges: {sorted(g.edges())}')
         print('--------------------------------------------')
         recompute(g,obs_method or "ogdf",dict(pdbid=split_pdbid_chain(pdbid_value)[0],chain=split_pdbid_chain(pdbid_value)[1],source=source_type,reduce=str(reduce_value),
                                                numbering=numbering,merge_residues=bool(merge)))
         options=[{"label":"None","value":"none"}]+[{"label":a,"value":a} for a in edge_attr_keys(g)]
-        return make_title(f"{pdbid_value}-{tit}",g),options,"type" if "type" in edge_attr_keys(g) else "none","original",0,(version or 0)+1,""
+        return make_title(f"{pdbid_value}-{tit}",g),options,"type" if "type" in edge_attr_keys(g) else "none","original",0,(version or 0)+1,"",""
 
     @app.callback(Output("graph-version","data",allow_duplicate=True),Output("subgraph-index","data",allow_duplicate=True),
     Output("obstruction-method-error","children"),Output("obstruction-method","value"),

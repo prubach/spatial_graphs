@@ -126,3 +126,19 @@ classify_theta_curve(subgraph, node_pos_3d, method="topoly")   # or "knotpy", "y
 - The search stops after 100 results, 1,000 candidates, 1,000 cycles, or 60 seconds, whichever comes first. The time limit is checked between operations, so an individual enumeration or classification can take longer. Limit and uncertainty warnings mark the report partial and make the precomputation command exit unsuccessfully; no results do not prove that no knotted theta exists.
 - To classify the selected curve, open "Advanced", choose topoly, knotpy or Yamada (UIUC), and click "Classify selected theta". Successful classifications are cached by curve geometry and method; failed classifications are not cached. Precomputation uses the same search: `python precompute_cache.py 1A8E --methods theta --no-subgraphs -j 1`. Older unfiltered theta report sections are reset to not precomputed when opened; other sections and historical snapshots are preserved.
 - Tests: `python -m unittest tests.test_theta_classification`.
+
+
+## Install knotpy and its dependencies
+
+```bash
+cd /home/pol/dev/ilbsm/knotpy
+pip install .
+cp /home/pol/dev/ilbsm/knotpy/knotpy/tables/data/*csv.gz ~/miniforge3/envs/sage/lib/python3.13/site-packages/knotpy/tables/data/
+
+## Install Yamada library
+
+```bash
+pip install cypari 
+python -m pip install /home/pol/dev/ilbsm/Yamada/
+
+```

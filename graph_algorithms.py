@@ -577,9 +577,24 @@ def find_knotted_k33_subgraphs(graph, node_pos_3d=None, params=None, limit=100):
     found = {}
     loops = find_knotted_loops(graph, node_pos_3d, params=params)
     _log(f'Knotted K_3,3 search: {len(loops)} knotted loops to expand')
-    # per-loop results are stored so an interrupted search resumes where it stopped
     path = _knot_cache_path(graph, node_pos_3d, 500, kind='k33knot', params=params)
-    stored = (_cache_read(path) or {}).get('loops', {})
+    info = _parse_cache_path(path)
+    base_key, pdbid = info['cache_key'], info.get('pdbid')
+    # Check for a compact final result written by a previous complete run.
+    _cached_full = _cache_read(path)
+    if _cached_full is not None and 'found' in _cached_full:
+        by_str = {str(n): n for n in graph.nodes()}
+        result = []
+        for entry in _cached_full['found']:
+            sg = nx.Graph([(by_str[u], by_str[v]) for u, v in entry])
+            sg.graph['kind'] = 'K_3,3'
+            sg.graph['sources'] = ['knotted loop']
+            result.append(sg)
+        return result[:limit]
+    # Per-loop checkpoint: one DB row per loop avoids accumulating a giant blob.
+    stored = _loop_partial_read(base_key, pdbid)
+    if not stored:
+        stored = (_cached_full or {}).get('loops', {})  # backward-compat with old format
     by_str = {str(n): n for n in graph.nodes()}
     for i, lp in enumerate(loops):
         key = ','.join(sorted(str(n) for n in lp['nodes']))
@@ -590,7 +605,7 @@ def find_knotted_k33_subgraphs(graph, node_pos_3d=None, params=None, limit=100):
         else:
             subs = enumerate_k33_subdivisions(graph, must_contain=loop_edges(lp['nodes']))
             stored[key] = [[[str(u), str(v)] for u, v in sg.edges()] for sg in subs]
-            _cache_write(path, dict(params=dict(params or {}, kind='k33knot'), loops=stored))
+            _loop_partial_write(base_key, key, stored[key], pdbid)
         _log(f'Knotted K_3,3 search: loop {i + 1}/{len(loops)} ({len(lp["nodes"])} nodes) -> {len(subs)} K_3,3 subdivisions')
         for sg in subs:
             ek = frozenset(frozenset(e) for e in sg.edges())
@@ -598,7 +613,11 @@ def find_knotted_k33_subgraphs(graph, node_pos_3d=None, params=None, limit=100):
                 sg.graph['kind'] = 'K_3,3'
                 sg.graph['sources'] = ['knotted loop']
                 found[ek] = sg
-    return sorted(found.values(), key=lambda g: (g.number_of_nodes(), sorted(map(str, g.nodes()))))[:limit]
+    result = sorted(found.values(), key=lambda g: (g.number_of_nodes(), sorted(map(str, g.nodes()))))[:limit]
+    _cache_write(path, dict(params=dict(params or {}, kind='k33knot'),
+                            found=[[[str(u), str(v)] for u, v in sg.edges()] for sg in result]))
+    _loop_partial_delete(base_key, pdbid)
+    return result
 def _iter_k5_minors(graph, must_contain=None, limit=1000, deadline=None, strict=False):
     """All minimal K_5 minor models of `graph` (5 branch trees plus the 10 joining edges; cyclomatic number 6)
     that contain every edge of `must_contain`. Each biconnected component is reduced to its core (chains of
@@ -732,13 +751,27 @@ def find_knotted_k5_minors(graph, node_pos_3d=None, params=None, max_results=Non
     """K_5 minor models that contain a knotted loop of `graph`.
     The models are enumerated from the knotted loops (a model is knotted when one of its cycles is),
     until none remain or the time limit is reached."""
+    path = _knot_cache_path(graph, node_pos_3d, 500, kind='k5knot', params=params)
+    info = _parse_cache_path(path)
+    base_key, pdbid = info['cache_key'], info.get('pdbid')
+    by_str = {str(n): n for n in graph.nodes()}
+    # Check for a compact final result written by a previous complete run.
+    _cached_full = _cache_read(path)
+    if _cached_full is not None and 'found' in _cached_full:
+        result = []
+        for entry in _cached_full['found']:
+            m = nx.Graph([(by_str[u], by_str[v]) for u, v in entry])
+            m.graph['kind'] = 'K_5 minor'
+            m.graph['sources'] = ['knotted loop']
+            result.append(m)
+        return result
     loops = find_knotted_loops(graph, node_pos_3d, params=params)
     deadline = time.monotonic() + time_limit
     found = {}
-    # per-loop results (also empty ones) are stored so the search is not repeated
-    path = _knot_cache_path(graph, node_pos_3d, 500, kind='k5knot', params=params)
-    stored = (_cache_read(path) or {}).get('loops', {})
-    by_str = {str(n): n for n in graph.nodes()}
+    # Per-loop checkpoint: one DB row per loop avoids accumulating a giant blob.
+    stored = _loop_partial_read(base_key, pdbid)
+    if not stored:
+        stored = (_cached_full or {}).get('loops', {})  # backward-compat with old format
     try:
         for i, lp in enumerate(loops):
             key = ','.join(sorted(str(n) for n in lp['nodes']))
@@ -747,7 +780,7 @@ def find_knotted_k5_minors(graph, node_pos_3d=None, params=None, max_results=Non
             else:
                 models = enumerate_k5_minors(graph, must_contain=loop_edges(lp['nodes']), deadline=deadline)
                 stored[key] = [[[str(u), str(v)] for u, v in m.edges()] for m in models]
-                _cache_write(path, dict(params=dict(params or {}, kind='k5knot'), loops=stored))
+                _loop_partial_write(base_key, key, stored[key], pdbid)
             _log(f'Knotted K_5 search: loop {i + 1}/{len(loops)} ({len(lp["nodes"])} nodes) -> {len(models)} K_5 minors')
             for model in models:
                 ek = frozenset(frozenset(e) for e in model.edges())
@@ -766,7 +799,12 @@ def find_knotted_k5_minors(graph, node_pos_3d=None, params=None, max_results=Non
         log.warning('Knotted K_5 minor search stopped after %ss; %d found', time_limit, len(found))
     except StopIteration:
         pass
-    return sorted(found.values(), key=lambda g: (g.number_of_nodes(), sorted(map(str, g.nodes()))))
+    result = sorted(found.values(), key=lambda g: (g.number_of_nodes(), sorted(map(str, g.nodes()))))
+    # Write compact final result and clean up per-loop partials.
+    _cache_write(path, dict(params=dict(params or {}, kind='k5knot'),
+                            found=[[[str(u), str(v)] for u, v in m.edges()] for m in result]))
+    _loop_partial_delete(base_key, pdbid)
+    return result
 class SearchResults(list):
     """A list of search results with non-fatal backend errors."""
     def __init__(self, values=(), warnings=()):
@@ -1192,6 +1230,9 @@ def _parse_cache_path(path):
 
 def _knotted_from_data(data):
     """Compute the knotted flag for the results table from a cache data dict."""
+    found = data.get('found')
+    if isinstance(found, list):
+        return int(bool(found))
     loops = data.get('loops')
     if isinstance(loops, list):
         return int(bool(loops))
@@ -1255,6 +1296,56 @@ def _cache_write(path, data):
         _cache_write_raw(info, data)
     except Exception as e:
         logging.warning('Could not write cache for %s: %s', info.get('cache_key', path), e)
+
+def _loop_partial_read(base_key, pdbid):
+    """Read all per-loop minor/subdivision checkpoint rows from the partials table.
+    Returns a dict {loop_key: edge_list_of_lists} assembled from rows written by
+    _loop_partial_write; empty dict if none exist."""
+    import json as _j
+    if not pdbid:
+        return {}
+    prefix = base_key + ':loop:'
+    try:
+        rows = _struct_db(pdbid).execute(
+            "SELECT analyzed_json FROM partials WHERE cache_key LIKE ?", (prefix + '%',)
+        ).fetchall()
+        result = {}
+        for (js,) in rows:
+            result.update(_j.loads(js))
+        return result
+    except Exception:
+        return {}
+
+def _loop_partial_write(base_key, loop_key, minors, pdbid):
+    """Write one loop's minor/subdivision list to the partials table as a small independent row.
+    Each row stores only that one loop's data, so the blob stays bounded regardless of the
+    total number of loops processed."""
+    import json as _j, hashlib, time as _t
+    if not pdbid:
+        return
+    h = hashlib.md5(loop_key.encode()).hexdigest()[:16]
+    pk = base_key + ':loop:' + h
+    try:
+        db = _struct_db(pdbid)
+        db.execute(
+            "INSERT OR REPLACE INTO partials (cache_key, analyzed_json, updated_at, pid) VALUES (?, ?, ?, ?)",
+            (pk, _j.dumps({loop_key: minors}, separators=(',', ':'), allow_nan=False),
+             _t.time(), os.getpid()),
+        )
+        db.commit()
+    except Exception as e:
+        logging.warning('Could not write loop partial %s: %s', pk[:24], e)
+
+def _loop_partial_delete(base_key, pdbid):
+    """Remove all per-loop checkpoint rows for base_key from the partials table."""
+    if not pdbid:
+        return
+    try:
+        db = _struct_db(pdbid)
+        db.execute("DELETE FROM partials WHERE cache_key LIKE ?", (base_key + ':loop:%',))
+        db.commit()
+    except Exception:
+        pass
 
 def _partial_read(partial_path):
     """Read partial analysis state from the per-structure DB, falling back to the JSON file."""

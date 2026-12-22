@@ -1,6 +1,7 @@
 """Persistent, graph-specific reports produced by the precomputation process."""
 
 import fcntl
+import gzip
 import hashlib
 import json
 import logging
@@ -19,6 +20,7 @@ from graph_data import TopolyReduce
 
 VERSION = 1
 PDF_VERSION = 8
+GZIP_THRESHOLD = 10 * 1024 * 1024  # 10 MB: reports larger than this are stored as .json.gz
 RETIRED_SECTION = 'k5knotcontracted'
 SECTIONS = {
     'knotted_loops': ('Knotted loops', 'All simple cycles are tested using closed-loop HOMFLY.'),
@@ -361,12 +363,17 @@ def _write_report(location, report, generate_pdf=True):
     report['generated_at'] = datetime.now(timezone.utc).isoformat()
     json_bytes = json.dumps(report, indent=2, ensure_ascii=True, allow_nan=False).encode('utf-8')
     digest = hashlib.sha256(json_bytes).hexdigest()
-    _atomic_write(os.path.join(location, digest + '.json'), json_bytes)
+    gzipped = len(json_bytes) > GZIP_THRESHOLD
+    if gzipped:
+        _atomic_write(os.path.join(location, digest + '.json.gz'), gzip.compress(json_bytes))
+    else:
+        _atomic_write(os.path.join(location, digest + '.json'), json_bytes)
     if generate_pdf:
         _atomic_write(os.path.join(location, f'{digest}.v{PDF_VERSION}.pdf'), _pdf_bytes(report))
     _atomic_write(os.path.join(location, 'latest.json'),
                   json.dumps({'version': VERSION, 'digest': digest,
-                              'pdf_version': PDF_VERSION if generate_pdf else None}).encode())
+                              'pdf_version': PDF_VERSION if generate_pdf else None,
+                              'gzipped': gzipped}).encode())
     keep = {digest}
     if prev_digest:
         keep.add(prev_digest)
@@ -577,7 +584,8 @@ def report_paths(graph, positions, params):
     if manifest.get('pdf_version') != PDF_VERSION:
         return None
     digest = manifest['digest']
-    paths = {'json': os.path.join(location, digest + '.json'),
+    json_path, _ = _json_path_for_manifest(location, manifest)
+    paths = {'json': json_path,
              'pdf': os.path.join(location, f'{digest}.v{PDF_VERSION}.pdf')}
     if not all(os.path.isfile(path) for path in paths.values()):
         raise ValueError('Incomplete report files')
@@ -590,7 +598,20 @@ def report_json_path(graph, positions, params):
     if found is None:
         return None
     location, manifest = found
-    return os.path.join(location, manifest['digest'] + '.json')
+    path, _ = _json_path_for_manifest(location, manifest)
+    return path
+
+
+def _json_path_for_manifest(location, manifest):
+    """Return (path, gzipped) for the JSON data file described by manifest."""
+    digest = manifest['digest']
+    if manifest.get('gzipped'):
+        return os.path.join(location, digest + '.json.gz'), True
+    # Backward compat: some old manifests lack the flag; check both.
+    gz_path = os.path.join(location, digest + '.json.gz')
+    if os.path.isfile(gz_path):
+        return gz_path, True
+    return os.path.join(location, digest + '.json'), False
 
 
 def _read_report(graph, positions, params):
@@ -598,13 +619,14 @@ def _read_report(graph, positions, params):
     if found is None:
         return None
     location, manifest = found
-    with open(os.path.join(location, manifest['digest'] + '.json'), 'rb') as f:
+    path, gzipped = _json_path_for_manifest(location, manifest)
+    with open(path, 'rb') as f:
         raw = f.read()
-    if hashlib.sha256(raw).hexdigest() != manifest['digest']:
-        log.warning("Report file %s is corrupted (digest mismatch); treating as unavailable",
-                    os.path.join(location, manifest['digest'] + '.json'))
+    json_bytes = gzip.decompress(raw) if gzipped else raw
+    if hashlib.sha256(json_bytes).hexdigest() != manifest['digest']:
+        log.warning("Report file %s is corrupted (digest mismatch); treating as unavailable", path)
         return None
-    report = json.loads(raw)
+    report = json.loads(json_bytes)
     if report['version'] != VERSION or report['graph_identity'] != graph_identity(graph, positions, params):
         raise ValueError('Report does not match the loaded graph')
     return report
