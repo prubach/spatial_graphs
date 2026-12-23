@@ -583,6 +583,7 @@ def find_knotted_k33_subgraphs(graph, node_pos_3d=None, params=None, limit=100):
     # Check for a compact final result written by a previous complete run.
     _cached_full = _cache_read(path)
     if _cached_full is not None and 'found' in _cached_full:
+        _log(f'Knotted K_3,3 search: returning {len(_cached_full["found"])} cached results')
         by_str = {str(n): n for n in graph.nodes()}
         result = []
         for entry in _cached_full['found']:
@@ -595,6 +596,9 @@ def find_knotted_k33_subgraphs(graph, node_pos_3d=None, params=None, limit=100):
     stored = _loop_partial_read(base_key, pdbid)
     if not stored:
         stored = (_cached_full or {}).get('loops', {})  # backward-compat with old format
+    n_cached = sum(1 for lp in loops if ','.join(sorted(str(n) for n in lp['nodes'])) in stored)
+    if n_cached:
+        _log(f'Knotted K_3,3 search: resuming, {n_cached}/{len(loops)} loops already in cache')
     by_str = {str(n): n for n in graph.nodes()}
     for i, lp in enumerate(loops):
         key = ','.join(sorted(str(n) for n in lp['nodes']))
@@ -758,6 +762,7 @@ def find_knotted_k5_minors(graph, node_pos_3d=None, params=None, max_results=Non
     # Check for a compact final result written by a previous complete run.
     _cached_full = _cache_read(path)
     if _cached_full is not None and 'found' in _cached_full:
+        _log(f'Knotted K_5 search: returning {len(_cached_full["found"])} cached results')
         result = []
         for entry in _cached_full['found']:
             m = nx.Graph([(by_str[u], by_str[v]) for u, v in entry])
@@ -772,6 +777,9 @@ def find_knotted_k5_minors(graph, node_pos_3d=None, params=None, max_results=Non
     stored = _loop_partial_read(base_key, pdbid)
     if not stored:
         stored = (_cached_full or {}).get('loops', {})  # backward-compat with old format
+    n_cached = sum(1 for lp in loops if ','.join(sorted(str(n) for n in lp['nodes'])) in stored)
+    if n_cached:
+        _log(f'Knotted K_5 search: resuming, {n_cached}/{len(loops)} loops already in cache')
     try:
         for i, lp in enumerate(loops):
             key = ','.join(sorted(str(n) for n in lp['nodes']))
@@ -1105,6 +1113,17 @@ def _theta_db():
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("CREATE TABLE IF NOT EXISTS theta_cache (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        conn.execute("""CREATE TABLE IF NOT EXISTS theta_results (
+            search_hash TEXT NOT NULL,
+            entry_idx   INTEGER NOT NULL,
+            entry_json  TEXT NOT NULL,
+            PRIMARY KEY (search_hash, entry_idx)
+        )""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS theta_search_meta (
+            search_hash   TEXT PRIMARY KEY,
+            warnings_json TEXT NOT NULL DEFAULT '[]',
+            examined      INTEGER NOT NULL DEFAULT 0
+        )""")
         conn.commit()
         atexit.register(conn.close)
         _theta_db_local.conn = conn

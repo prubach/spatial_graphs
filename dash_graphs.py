@@ -718,6 +718,7 @@ def create_app(G=None, title="Graph Planarity Visualization", pdbid="", is_topol
             return "Click K_3,3, K_5 minor, Knotted K_3,3, K_5 models with knotted loops or Knotted theta curves."
         subgraphs=state['multi_subgraphs']
         n=len(subgraphs)
+        total=getattr(subgraphs,'total',n)
         name=FAMILY_LABELS[method]
         if n==0:
             return f"No {name} found."
@@ -730,8 +731,12 @@ def create_app(G=None, title="Graph Planarity Visualization", pdbid="", is_topol
                 type_indices=[i for i,s in enumerate(subgraphs) if _theta_type_key(s)==current_type]
                 pos_in_type=(type_indices.index(idx)+1) if idx in type_indices else 1
                 text=f"instance {pos_in_type} of {len(type_indices)}"
+                if total>n:
+                    text+=f" (showing {n} of {total})"
             else:
                 text=f"{name} {idx+1} of {n}"
+                if total>n:
+                    text+=f" of {total} total"
         else:
             text=f"{name} {idx+1} of {n}"
         if method=="theta":

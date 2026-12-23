@@ -41,10 +41,11 @@ _KNOTPY_TABLE = None
 
 class KnottedThetaResults(list):
     """Search results with explicit limits and classification uncertainties."""
-    def __init__(self, values=(), warnings=(), examined=0):
+    def __init__(self, values=(), warnings=(), examined=0, total=None):
         super().__init__(values)
         self.warnings = list(warnings)
         self.examined = examined
+        self.total = len(self) if total is None else total
 
 
 def _knotted_results_cache_path(labels, edges_key, result_limit, candidate_limit, cycle_limit):
@@ -52,7 +53,45 @@ def _knotted_results_cache_path(labels, edges_key, result_limit, candidate_limit
         [KNOTTED_THETA_SEARCH_VERSION, result_limit, candidate_limit, cycle_limit, labels, edges_key])
 
 
+def _search_hash_from_path(path):
+    """Extract the hex hash from a theta_knotted_*.json path."""
+    import re
+    m = re.search(r'theta_knotted_([0-9a-f]{64})(?:\.json)?$', path)
+    return m.group(1) if m else None
+
+
+def _build_theta_graph(entry, nodes, graph):
+    """Reconstruct one NetworkX theta graph from a serialised dict entry.
+    Raises ValueError on invalid data."""
+    node_ids = entry['nodes']
+    edge_ids = entry['edges']
+    if (not isinstance(node_ids, list) or not isinstance(edge_ids, list)
+            or any(type(i) is not int or not 0 <= i < len(nodes) for i in node_ids)
+            or len(set(node_ids)) != len(node_ids)
+            or any(not isinstance(e, list) or len(e) != 2
+                   or any(type(i) is not int or not 0 <= i < len(nodes) or i not in node_ids
+                          for i in e)
+                   for e in edge_ids)):
+        raise ValueError("invalid node or edge indices")
+    selected = [nodes[i] for i in node_ids]
+    theta = nx.Graph()
+    theta.add_nodes_from((n, dict(graph.nodes[n])) for n in selected)
+    theta.add_edges_from((nodes[u], nodes[v]) for u, v in edge_ids)
+    if not is_theta_graph(theta) or any(not graph.has_edge(u, v) for u, v in theta.edges()):
+        raise ValueError("invalid theta in results cache")
+    for attr in ('theta_classification', 'theta_classification_error', 'knotted_yamada',
+                 'knotpy_classification', 'yamada_classification'):
+        if attr in entry:
+            theta.graph[attr] = entry[attr]
+    kc = entry.get('knotted_constituent')
+    if kc:
+        theta.graph['knotted_constituent'] = {
+            'nodes': [nodes[i] for i in kc['node_indices']], 'knot': kc['knot']}
+    return theta
+
+
 def _save_knotted_results(path, found, idx, warnings, examined):
+    import json as _j
     import graph_algorithms as ga
     def _ser(theta):
         d = {'nodes': [idx[n] for n in theta],
@@ -67,44 +106,68 @@ def _save_knotted_results(path, found, idx, warnings, examined):
             d['knotted_constituent'] = {'node_indices': [idx[n] for n in kc['nodes']],
                                         'knot': kc['knot']}
         return d
-    ga._write_json(path, {'results': [_ser(t) for t in found],
-                          'warnings': warnings, 'examined': examined})
+    search_hash = _search_hash_from_path(path)
+    if search_hash:
+        db = ga._theta_db()
+        db.execute("DELETE FROM theta_results WHERE search_hash=?", (search_hash,))
+        db.execute("DELETE FROM theta_search_meta WHERE search_hash=?", (search_hash,))
+        db.executemany(
+            "INSERT INTO theta_results (search_hash, entry_idx, entry_json) VALUES (?, ?, ?)",
+            [(search_hash, i, _j.dumps(_ser(t), separators=(',', ':'), allow_nan=False))
+             for i, t in enumerate(found)],
+        )
+        db.execute("INSERT INTO theta_search_meta (search_hash, warnings_json, examined) VALUES (?, ?, ?)",
+                   (search_hash, _j.dumps(warnings), examined))
+        db.commit()
+        if os.path.exists(path):
+            os.remove(path)
+    else:
+        ga._write_json(path, {'results': [_ser(t) for t in found],
+                               'warnings': warnings, 'examined': examined})
 
 
-def _load_knotted_results(path, graph, nodes):
+def _load_knotted_results(path, graph, nodes, limit=None):
+    import json as _j
     import graph_algorithms as ga
+    search_hash = _search_hash_from_path(path)
+    if search_hash:
+        db = ga._theta_db()
+        meta = db.execute(
+            "SELECT warnings_json, examined FROM theta_search_meta WHERE search_hash=?",
+            (search_hash,),
+        ).fetchone()
+        if meta is not None:
+            total = db.execute(
+                "SELECT COUNT(*) FROM theta_results WHERE search_hash=?", (search_hash,)
+            ).fetchone()[0]
+            sql = "SELECT entry_json FROM theta_results WHERE search_hash=? ORDER BY entry_idx"
+            if limit is not None:
+                sql += f" LIMIT {int(limit)}"
+            rows = db.execute(sql, (search_hash,)).fetchall()
+            try:
+                found = [_build_theta_graph(_j.loads(r[0]), nodes, graph) for r in rows]
+                return KnottedThetaResults(found, _j.loads(meta[0]), meta[1], total=total)
+            except (KeyError, TypeError, IndexError, ValueError) as e:
+                log.warning("Invalid theta DB entry for %s; recomputing: %s", search_hash[:16], e)
+                return None
+    # Fallback: JSON file (lazy migration into SQLite).
     data = ga._read_json(path)
     if data is None:
         return None
     try:
-        found = []
-        for entry in data['results']:
-            node_ids = entry['nodes']
-            edge_ids = entry['edges']
-            if (not isinstance(node_ids, list) or not isinstance(edge_ids, list)
-                    or any(type(i) is not int or not 0 <= i < len(nodes) for i in node_ids)
-                    or len(set(node_ids)) != len(node_ids)
-                    or any(not isinstance(e, list) or len(e) != 2
-                           or any(type(i) is not int or not 0 <= i < len(nodes) or i not in node_ids
-                                  for i in e)
-                           for e in edge_ids)):
-                raise ValueError("invalid node or edge indices")
-            selected = [nodes[i] for i in node_ids]
-            theta = nx.Graph()
-            theta.add_nodes_from((n, dict(graph.nodes[n])) for n in selected)
-            theta.add_edges_from((nodes[u], nodes[v]) for u, v in edge_ids)
-            if not is_theta_graph(theta) or any(not graph.has_edge(u, v) for u, v in theta.edges()):
-                raise ValueError("invalid theta in results cache")
-            for attr in ('theta_classification', 'theta_classification_error', 'knotted_yamada',
-                         'knotpy_classification', 'yamada_classification'):
-                if attr in entry:
-                    theta.graph[attr] = entry[attr]
-            kc = entry.get('knotted_constituent')
-            if kc:
-                theta.graph['knotted_constituent'] = {
-                    'nodes': [nodes[i] for i in kc['node_indices']], 'knot': kc['knot']}
-            found.append(theta)
-        return KnottedThetaResults(found, data.get('warnings', []), data.get('examined', 0))
+        all_results = data['results']
+        total = len(all_results)
+        found_all = [_build_theta_graph(e, nodes, graph) for e in all_results]
+        # Migrate to SQLite so future loads are cheap.
+        if search_hash:
+            try:
+                _save_knotted_results(path, found_all,
+                                      {n: i for i, n in enumerate(nodes)},
+                                      data.get('warnings', []), data.get('examined', 0))
+            except Exception as mig_e:
+                log.warning("theta results migration failed for %s: %s", search_hash[:16], mig_e)
+        found = found_all[:limit] if limit is not None else found_all
+        return KnottedThetaResults(found, data.get('warnings', []), data.get('examined', 0), total=total)
     except (KeyError, TypeError, IndexError, ValueError) as e:
         log.warning("Invalid knotted theta results cache %s; recomputing: %s", path, e)
         return None
@@ -129,12 +192,16 @@ def load_knotted_thetas_from_cache(graph):
 
 def find_knotted_thetas(graph, positions=None, params=None, *, result_limit=MAX_KNOTTED_THETAS,
                         candidate_limit=MAX_THETA_CANDIDATES, cycle_limit=MAX_THETA_CYCLES,
-                        time_limit=THETA_SEARCH_SECONDS, dual=False):
+                        time_limit=THETA_SEARCH_SECONDS, dual=False, display_limit=1000):
     """Search cycle-plus-path theta subdivisions, prioritizing cached knotted cycles.
 
     A nontrivial Yamada label or a knotted constituent cycle is evidence of knotting.
     Trivial or unlisted Yamada labels cannot prove a theta curve is unknotted.
     Limits are checked between operations; a single classification can exceed the deadline.
+
+    display_limit caps how many results are reconstructed as NetworkX graphs when loading
+    from cache (ignored during dual/precompute, which always loads all). The full count is
+    available as result.total even when the list is shorter.
     """
     import graph_algorithms as ga
     if min(result_limit, candidate_limit, cycle_limit, time_limit) <= 0:
@@ -152,8 +219,13 @@ def find_knotted_thetas(graph, positions=None, params=None, *, result_limit=MAX_
     _idx = {n: i for i, n in enumerate(_nodes_ord)}
     _edges_key = [[_idx[u], _idx[v]] for u, v in ordered.edges()]
     _results_path = _knotted_results_cache_path(_labels, _edges_key, result_limit, candidate_limit, cycle_limit)
-    _cached = _load_knotted_results(_results_path, graph, _nodes_ord)
+    _load_limit = None if dual else display_limit
+    _cached = _load_knotted_results(_results_path, graph, _nodes_ord, limit=_load_limit)
     if _cached is not None:
+        if _cached.total > len(_cached):
+            _cached.warnings.append(
+                f'Showing first {len(_cached)} of {_cached.total} cached results '
+                f'(memory limit; navigate through the shown results).')
         if dual:
             _updated = False
             for _theta in _cached:
