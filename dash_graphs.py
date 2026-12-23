@@ -812,6 +812,7 @@ def create_app(G=None, title="Graph Planarity Visualization", pdbid="", is_topol
     Input("theta-search-poll","n_intervals"),
     State("graph-version","data"),State("k5-representation","value"),prevent_initial_call=True)
     def find_family(_k33,_k5,_k33knot,_k5knot,_theta,_poll,version,representation):
+        _loaded_from_cache=False
         if ctx.triggered_id=="theta-search-poll":
             job=state.get('theta_job')
             if not job or job['graph'] is not state['G']:
@@ -837,6 +838,7 @@ def create_app(G=None, title="Graph Planarity Visualization", pdbid="", is_topol
             if _from_cache is not None:
                 state['theta_job']=None
                 method="theta"
+                _loaded_from_cache=True
                 res=compute_obstructions(graph,state['pos'],method,theta_results=_from_cache)
             else:
                 job={'graph':graph,'running':True}
@@ -865,13 +867,15 @@ def create_app(G=None, title="Graph Planarity Visualization", pdbid="", is_topol
         state.update(res,obs_method=method,within_cache={},within_job=None)
         message="; ".join(res.get('search_warnings',()))
         params=state.get('graph_params',{})
-        if params.get('pdbid') and params.get('chain'):
-            try:
-                structure_reports.publish_found(state['G'],state.get('node_pos_3d'),params,method,res['multi_subgraphs'])
-                state['report_write_error']=None
-            except Exception as e:
-                state['report_write_error']=str(e)
-                message=f"Search completed, but report update failed: {e}"
+        if params.get('pdbid') and params.get('chain') and not _loaded_from_cache:
+            _g=state['G']; _pos=state.get('node_pos_3d'); _subs=res['multi_subgraphs']
+            def _publish():
+                try:
+                    structure_reports.publish_found(_g,_pos,params,method,_subs)
+                    state['report_write_error']=None
+                except Exception as e:
+                    state['report_write_error']=str(e)
+            threading.Thread(target=_publish,daemon=True).start()
         found=bool(res['multi_subgraphs'])
         return (version or 0)+1,0,"multi" if found else "original",["on"] if found else [],message,True
 
@@ -930,7 +934,7 @@ def create_app(G=None, title="Graph Planarity Visualization", pdbid="", is_topol
                 cache[key]=dict(loops=loops,contraction_disagreements=disagreements,contraction_disagreement_pairs=pairs)
             except Exception as e:
                 cache[key]=dict(loops=[],error=str(e))
-            if 'error' not in cache[key] and params.get('pdbid') and params.get('chain') and state.get('multi_subgraphs') is subs:
+            if 'error' not in cache[key] and params.get('pdbid') and params.get('chain') and family != 'theta' and state.get('multi_subgraphs') is subs:
                 try:
                     shown=displayed_subgraph(idx,simplified,method)
                     if sub.graph.get('knotted_loops') is None or simplified:

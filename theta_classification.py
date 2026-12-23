@@ -60,8 +60,9 @@ def _search_hash_from_path(path):
     return m.group(1) if m else None
 
 
-def _build_theta_graph(entry, nodes, graph):
+def _build_theta_graph(entry, nodes, graph, validate=True):
     """Reconstruct one NetworkX theta graph from a serialised dict entry.
+    validate=False skips is_theta_graph / has_edge checks (safe for trusted DB rows).
     Raises ValueError on invalid data."""
     node_ids = entry['nodes']
     edge_ids = entry['edges']
@@ -77,7 +78,7 @@ def _build_theta_graph(entry, nodes, graph):
     theta = nx.Graph()
     theta.add_nodes_from((n, dict(graph.nodes[n])) for n in selected)
     theta.add_edges_from((nodes[u], nodes[v]) for u, v in edge_ids)
-    if not is_theta_graph(theta) or any(not graph.has_edge(u, v) for u, v in theta.edges()):
+    if validate and (not is_theta_graph(theta) or any(not graph.has_edge(u, v) for u, v in theta.edges())):
         raise ValueError("invalid theta in results cache")
     for attr in ('theta_classification', 'theta_classification_error', 'knotted_yamada',
                  'knotpy_classification', 'yamada_classification'):
@@ -145,7 +146,7 @@ def _load_knotted_results(path, graph, nodes, limit=None):
                 sql += f" LIMIT {int(limit)}"
             rows = db.execute(sql, (search_hash,)).fetchall()
             try:
-                found = [_build_theta_graph(_j.loads(r[0]), nodes, graph) for r in rows]
+                found = [_build_theta_graph(_j.loads(r[0]), nodes, graph, validate=False) for r in rows]
                 return KnottedThetaResults(found, _j.loads(meta[0]), meta[1], total=total)
             except (KeyError, TypeError, IndexError, ValueError) as e:
                 log.warning("Invalid theta DB entry for %s; recomputing: %s", search_hash[:16], e)
@@ -173,8 +174,12 @@ def _load_knotted_results(path, graph, nodes, limit=None):
         return None
 
 
-def load_knotted_thetas_from_cache(graph):
-    """Return cached knotted theta search results for `graph`, or None if not cached."""
+def load_knotted_thetas_from_cache(graph, limit=1000):
+    """Return cached knotted theta search results for `graph`, or None if not cached.
+
+    limit caps the number of NetworkX graphs built (same as find_knotted_thetas display_limit).
+    Pass limit=None to load all (expensive for large caches).
+    """
     ordered = nx.Graph()
     ordered.add_nodes_from((n, dict(graph.nodes[n])) for n in sorted(graph, key=str))
     ordered.add_edges_from(sorted((tuple(sorted((u, v), key=str)) for u, v in graph.edges()),
@@ -187,7 +192,12 @@ def load_knotted_thetas_from_cache(graph):
     edges_key = [[idx[u], idx[v]] for u, v in ordered.edges()]
     path = _knotted_results_cache_path(labels, edges_key,
                                        MAX_KNOTTED_THETAS, MAX_THETA_CANDIDATES, MAX_THETA_CYCLES)
-    return _load_knotted_results(path, graph, nodes_ord)
+    result = _load_knotted_results(path, graph, nodes_ord, limit=limit)
+    if result is not None and result.total > len(result):
+        result.warnings.append(
+            f'Showing first {len(result)} of {result.total} cached results '
+            f'(memory limit; navigate through the shown results).')
+    return result
 
 
 def find_knotted_thetas(graph, positions=None, params=None, *, result_limit=MAX_KNOTTED_THETAS,

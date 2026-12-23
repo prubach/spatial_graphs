@@ -22,6 +22,8 @@ VERSION = 1
 PDF_VERSION = 8
 GZIP_THRESHOLD = 10 * 1024 * 1024  # 10 MB: reports larger than this are stored as .json.gz
 RETIRED_SECTION = 'k5knotcontracted'
+# Monolithic report files larger than this are not read into memory; section files are used instead.
+_MAX_MONOLITHIC_COMPRESSED = 50 * 1024 * 1024
 SECTIONS = {
     'knotted_loops': ('Knotted loops', 'All simple cycles are tested using closed-loop HOMFLY.'),
     'k33': ('K_3,3 subdivisions', 'Results from the available OGDF and SageMath finders.'),
@@ -125,7 +127,10 @@ def _prune_old_reports(location, keep_digests):
     """Delete report files (JSON/PDF) whose digest is not in keep_digests."""
     keep = set(keep_digests)
     for fname in os.listdir(location):
-        if fname in ('latest.json', '.lock'):
+        if fname in ('latest.json', '.lock', 'report-meta.json'):
+            continue
+        # Preserve per-section files (section-*.json.gz) — not digest-keyed.
+        if fname.startswith('section-'):
             continue
         m = re.match(r'^([0-9a-f]{64})\.', fname)
         if m and m.group(1) not in keep:
@@ -133,6 +138,64 @@ def _prune_old_reports(location, keep_digests):
                 os.remove(os.path.join(location, fname))
             except OSError:
                 pass
+
+
+# --- Per-section file helpers ---
+# Each section is stored as section-{key}.json.gz alongside the main report.
+# This avoids reading/writing the full monolithic report on every small update.
+
+def _section_path(location, key):
+    return os.path.join(location, f'section-{key}.json.gz')
+
+def _meta_path(location):
+    return os.path.join(location, 'report-meta.json')
+
+def _read_section_file(location, key):
+    """Read a per-section results file. Returns None if not found or unreadable."""
+    path = _section_path(location, key)
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, 'rb') as f:
+            return json.loads(gzip.decompress(f.read()))
+    except Exception as e:
+        log.warning("Could not read section file %s: %s", path, e)
+        return None
+
+def _write_section_file(location, key, section):
+    raw = json.dumps(section, separators=(',', ':'), allow_nan=False).encode()
+    _atomic_write(_section_path(location, key), gzip.compress(raw, compresslevel=9))
+
+def _read_report_meta(location):
+    """Read the lightweight report-meta.json (no results, just structure + section statuses)."""
+    try:
+        with open(_meta_path(location), encoding='utf-8') as f:
+            return json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return None
+
+def _write_report_meta(location, meta):
+    _atomic_write(_meta_path(location), json.dumps(meta, separators=(',', ':'), allow_nan=False).encode())
+
+def _build_report_skeleton(graph, positions, params):
+    """Create a fresh report structure dict (all sections at 'not_precomputed', no results)."""
+    return {
+        'version': VERSION,
+        'graph_identity': graph_identity(graph, positions, params),
+        'structure': {k: params.get(k) for k in ('pdbid', 'chain', 'source', 'reduce', 'numbering', 'merge_residues')},
+        'graph': {'nodes': graph.number_of_nodes(), 'edges': graph.number_of_edges()},
+        'sections': {name: {'title': title, 'status': 'not_precomputed', 'limitations': limits}
+                     for name, (title, limits) in SECTIONS.items()},
+    }
+
+def _assemble_full_report(location, skeleton):
+    """Build a complete report dict by overlaying section files onto the skeleton."""
+    report = {k: v for k, v in skeleton.items() if k != 'sections'}
+    report['sections'] = {}
+    for key, sec_meta in skeleton.get('sections', {}).items():
+        sec_file = _read_section_file(location, key)
+        report['sections'][key] = sec_file if sec_file is not None else sec_meta
+    return report
 
 
 def _subgraph_knot_summary(analyses):
@@ -385,6 +448,30 @@ _CLASSIFICATION_KEYS = {'topoly': 'theta_classification', 'knotpy': 'knotpy_clas
                         'yamada': 'yamada_classification'}
 
 
+def _migrate_section(key, section):
+    """Apply any pending migrations to a single section dict in-place. Returns True if changed."""
+    changed = False
+    if key == 'theta':
+        from theta_classification import KNOTTED_THETA_SEARCH_VERSION
+        if section.get('search_version') != KNOTTED_THETA_SEARCH_VERSION:
+            title, limits = SECTIONS['theta']
+            section.clear()
+            section.update({'title': title, 'limitations': limits, 'status': 'not_precomputed',
+                            'search_version': KNOTTED_THETA_SEARCH_VERSION})
+            return True
+        for entry in section.get('results', []):
+            if (entry['graph'].get('theta_classification') or {}).get('method') == 'knotpy':
+                misfiled = entry['graph'].pop('theta_classification')
+                entry['graph'].setdefault('knotpy_classification', misfiled)
+                changed = True
+            for view in ('original', 'simplified'):
+                an = entry.get('analysis', {}).get(view, {})
+                if an.get('status') == 'partial' and 'knotted_loops' in an and 'homfly' not in an:
+                    an['status'] = 'complete'
+                    changed = True
+    return changed
+
+
 def _migrate_sections(report):
     section = report['sections'].pop(RETIRED_SECTION, None)
     changed = section is not None
@@ -422,23 +509,51 @@ def _update_section(graph, positions, params, key, update, generate_pdf=True):
     os.makedirs(location, exist_ok=True)
     with open(os.path.join(location, '.lock'), 'a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        report = _read_report(graph, positions, params)
-        if report is None:
-            report = {
-                'version': VERSION, 'graph_identity': graph_identity(graph, positions, params),
-                'structure': {k: params.get(k) for k in ('pdbid', 'chain', 'source', 'reduce', 'numbering', 'merge_residues')},
-                'graph': {'nodes': graph.number_of_nodes(), 'edges': graph.number_of_edges()},
-                'sections': {name: {'title': title, 'status': 'not_precomputed', 'limitations': limits}
-                             for name, (title, limits) in SECTIONS.items()},
-            }
-        _migrate_sections(report)
+
+        # Fast path: read only this section's file (avoids loading large monolithic reports).
+        old_section = _read_section_file(location, key)
+        skeleton = _read_report_meta(location)
+
+        # First use for this key: migrate from monolithic report if it is small enough.
+        if old_section is None:
+            full_report = _read_report(graph, positions, params)  # returns None if file > 50 MB
+            if full_report is not None:
+                _migrate_sections(full_report)
+                for k in SECTIONS:
+                    if k in full_report['sections'] and not os.path.isfile(_section_path(location, k)):
+                        _write_section_file(location, k, full_report['sections'][k])
+                old_section = full_report['sections'].get(key, {})
+                if skeleton is None:
+                    skeleton = {fld: v for fld, v in full_report.items() if fld != 'sections'}
+                    skeleton['sections'] = {
+                        n: {f: d for f, d in s.items() if f != 'results'}
+                        for n, s in full_report['sections'].items()
+                    }
+                    _write_report_meta(location, skeleton)
+
+        if skeleton is None:
+            skeleton = _build_report_skeleton(graph, positions, params)
+            _write_report_meta(location, skeleton)
+
         title, limits = SECTIONS[key]
-        section = update(report['sections'][key])
+        _migrate_section(key, old_section or {})
+        section = update(old_section or {})
         if key == 'theta':
             from theta_classification import KNOTTED_THETA_SEARCH_VERSION
             section['search_version'] = KNOTTED_THETA_SEARCH_VERSION
-        report['sections'][key] = {'title': title, 'limitations': limits, **section}
-        _write_report(location, report, generate_pdf=generate_pdf)
+        section = {'title': title, 'limitations': limits, **section}
+
+        # Write section file (only this section — fast regardless of report size).
+        _write_section_file(location, key, section)
+
+        # Keep skeleton metadata current (status/count, no results).
+        skeleton['sections'][key] = {f: d for f, d in section.items() if f != 'results'}
+        _write_report_meta(location, skeleton)
+
+        # Write the monolithic JSON + PDF only when explicitly requested (expensive for large reports).
+        if generate_pdf:
+            full_report = _assemble_full_report(location, skeleton)
+            _write_report(location, full_report, generate_pdf=True)
 
 def publish_section(graph, positions, params, key, section, generate_pdf=True):
     """Atomically publish a JSON/PDF pair, merging previously completed sections."""
@@ -519,7 +634,7 @@ def publish_found(graph, positions, params, key, subgraphs, generate_pdf=True):
     _update_section(graph, positions, params, key, merge, generate_pdf=generate_pdf)
 
 
-def update_found_batch(graph, positions, params, key, updates, generate_pdf=True):
+def update_found_batch(graph, positions, params, key, updates, generate_pdf=False):
     """Merge analyses into matching results under the report lock."""
     updates = [(_result_key(graph_data(subgraph)), view, detail, classification)
                for subgraph, view, detail, classification in updates]
@@ -555,9 +670,11 @@ def update_found_batch(graph, positions, params, key, updates, generate_pdf=True
     _update_section(graph, positions, params, key, merge, generate_pdf=generate_pdf)
 
 
-def update_found(graph, positions, params, key, subgraph, view=None, detail=None, classification=None):
+def update_found(graph, positions, params, key, subgraph, view=None, detail=None, classification=None,
+                 generate_pdf=False):
     """Merge a later analysis into the matching result."""
-    update_found_batch(graph, positions, params, key, [(subgraph, view, detail, classification)])
+    update_found_batch(graph, positions, params, key, [(subgraph, view, detail, classification)],
+                       generate_pdf=generate_pdf)
 
 
 def _report_manifest(graph, positions, params):
@@ -620,6 +737,14 @@ def _read_report(graph, positions, params):
         return None
     location, manifest = found
     path, gzipped = _json_path_for_manifest(location, manifest)
+    try:
+        file_size = os.path.getsize(path)
+    except OSError:
+        return None
+    if file_size > _MAX_MONOLITHIC_COMPRESSED:
+        log.warning("Report file %s (%d MB compressed) exceeds size limit; using section files",
+                    path, file_size // 1024 // 1024)
+        return None
     with open(path, 'rb') as f:
         raw = f.read()
     json_bytes = gzip.decompress(raw) if gzipped else raw
@@ -633,13 +758,35 @@ def _read_report(graph, positions, params):
 
 
 def load_report(graph, positions, params):
-    report = _read_report(graph, positions, params)
-    from theta_classification import KNOTTED_THETA_SEARCH_VERSION
-    theta = report['sections'].get('theta') if report is not None else None
-    if (report is None or (RETIRED_SECTION not in report['sections'] and
-                           theta is not None and theta.get('search_version') == KNOTTED_THETA_SEARCH_VERSION)):
-        return report
     location = report_location(graph, positions, params)
+    if location is None:
+        return None
+
+    # Prefer the section-file format (report-meta.json + section-*.json.gz).
+    skeleton = _read_report_meta(location)
+    if skeleton is not None:
+        if skeleton.get('graph_identity') != graph_identity(graph, positions, params):
+            raise ValueError('Report does not match the loaded graph')
+        any_changed = False
+        for k in SECTIONS:
+            sec = _read_section_file(location, k)
+            if sec is not None and _migrate_section(k, sec):
+                _write_section_file(location, k, sec)
+                skeleton['sections'][k] = {f: d for f, d in sec.items() if f != 'results'}
+                any_changed = True
+        if any_changed:
+            _write_report_meta(location, skeleton)
+        return _assemble_full_report(location, skeleton)
+
+    # Legacy: monolithic report (skipped if file > _MAX_MONOLITHIC_COMPRESSED).
+    report = _read_report(graph, positions, params)
+    if report is None:
+        return None
+    from theta_classification import KNOTTED_THETA_SEARCH_VERSION
+    theta = report['sections'].get('theta')
+    if (RETIRED_SECTION not in report['sections'] and
+            theta is not None and theta.get('search_version') == KNOTTED_THETA_SEARCH_VERSION):
+        return report
     with open(os.path.join(location, '.lock'), 'a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         report = _read_report(graph, positions, params)
