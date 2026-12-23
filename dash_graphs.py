@@ -478,15 +478,19 @@ def create_app(G=None, title="Graph Planarity Visualization", pdbid="", is_topol
         if n==0:
             return 0
         idx=(idx or 0)%n
-        if state.get('obs_method')=='theta':
-            current_type=_theta_type_key(subgraphs[idx])
-            type_indices=[i for i,s in enumerate(subgraphs) if _theta_type_key(s)==current_type]
-            if len(type_indices)>1:
-                pos=type_indices.index(idx) if idx in type_indices else 0
-                if ctx.triggered_id=="next-btn":
-                    return type_indices[(pos+1)%len(type_indices)]
-                return type_indices[(pos-1)%len(type_indices)]
-            return idx
+        method=state.get('obs_method')
+        if method in ('theta','k5knot'):
+            type_key_fn=_theta_type_key if method=='theta' else _k5knot_type_key
+            groups=((_theta_type_groups if method=='theta' else _k5knot_type_groups)(subgraphs))
+            if len(groups)>1:
+                current_type=type_key_fn(subgraphs[idx])
+                type_indices=[i for i,s in enumerate(subgraphs) if type_key_fn(s)==current_type]
+                if len(type_indices)>1:
+                    pos=type_indices.index(idx) if idx in type_indices else 0
+                    if ctx.triggered_id=="next-btn":
+                        return type_indices[(pos+1)%len(type_indices)]
+                    return type_indices[(pos-1)%len(type_indices)]
+                return idx
         if ctx.triggered_id=="next-btn":
             return (idx+1)%n
         return (idx-1)%n
@@ -516,18 +520,34 @@ def create_app(G=None, title="Graph Planarity Visualization", pdbid="", is_topol
                 order.append(t)
         return [(t,seen[t]) for t in order]
 
+    def _k5knot_type_key(subgraph):
+        return subgraph.graph.get('knotted_loop_knot') or '?'
+
+    def _k5knot_type_groups(subgraphs):
+        """Return [(type_key, first_index), ...] in order of first appearance."""
+        seen={}
+        order=[]
+        for i,s in enumerate(subgraphs):
+            t=_k5knot_type_key(s)
+            if t not in seen:
+                seen[t]=i
+                order.append(t)
+        return [(t,seen[t]) for t in order]
+
     @app.callback(Output("subgraph-index","data",allow_duplicate=True),
     Input("prev-type-btn","n_clicks"),Input("next-type-btn","n_clicks"),
     State("subgraph-index","data"),prevent_initial_call=True)
     def navigate_type(_prev,_next,idx):
         subgraphs=state['multi_subgraphs']
-        if not subgraphs or state.get('obs_method')!='theta':
+        method=state.get('obs_method')
+        if not subgraphs or method not in ('theta','k5knot'):
             raise PreventUpdate
-        groups=_theta_type_groups(subgraphs)
+        type_key_fn=_theta_type_key if method=='theta' else _k5knot_type_key
+        groups=(_theta_type_groups if method=='theta' else _k5knot_type_groups)(subgraphs)
         if len(groups)<=1:
             raise PreventUpdate
         idx=(idx or 0)%len(subgraphs)
-        current_type=_theta_type_key(subgraphs[idx])
+        current_type=type_key_fn(subgraphs[idx])
         type_keys=[t for t,_ in groups]
         pos=type_keys.index(current_type) if current_type in type_keys else 0
         new_pos=(pos+1)%len(groups) if ctx.triggered_id=="next-type-btn" else (pos-1)%len(groups)
@@ -536,19 +556,28 @@ def create_app(G=None, title="Graph Planarity Visualization", pdbid="", is_topol
     @app.callback(Output("theta-type-nav-row","style"),Output("theta-type-info","children"),
     Input("subgraph-index","data"),Input("graph-version","data"))
     def update_theta_type_nav(idx,_version):
-        if state.get('obs_method')!='theta':
-            return {"display":"none"},""
+        method=state.get('obs_method')
         subgraphs=state['multi_subgraphs']
-        if not subgraphs:
+        if method not in ('theta','k5knot') or not subgraphs:
             return {"display":"none"},""
-        groups=_theta_type_groups(subgraphs)
-        if len(groups)<=1:
-            return {"display":"none"},""
-        idx=(idx or 0)%len(subgraphs)
-        current_type=_theta_type_key(subgraphs[idx])
-        type_keys=[t for t,_ in groups]
-        pos=type_keys.index(current_type) if current_type in type_keys else 0
-        text=f"type {current_type} ({pos+1} of {len(groups)})"
+        if method=='theta':
+            groups=_theta_type_groups(subgraphs)
+            if len(groups)<=1:
+                return {"display":"none"},""
+            idx=(idx or 0)%len(subgraphs)
+            current_type=_theta_type_key(subgraphs[idx])
+            type_keys=[t for t,_ in groups]
+            pos=type_keys.index(current_type) if current_type in type_keys else 0
+            text=f"type {current_type} ({pos+1} of {len(groups)})"
+        else:
+            groups=_k5knot_type_groups(subgraphs)
+            if len(groups)<=1:
+                return {"display":"none"},""
+            idx=(idx or 0)%len(subgraphs)
+            current_type=_k5knot_type_key(subgraphs[idx])
+            type_keys=[t for t,_ in groups]
+            pos=type_keys.index(current_type) if current_type in type_keys else 0
+            text=f"loop knot {current_type} ({pos+1} of {len(groups)})"
         return ROW,text
 
     def wirtinger_block(nodes, graph=None):
@@ -724,11 +753,12 @@ def create_app(G=None, title="Graph Planarity Visualization", pdbid="", is_topol
             return f"No {name} found."
         idx=(idx or 0)%n
         sources=subgraphs[idx].graph.get('sources')
-        if method=="theta":
-            groups=_theta_type_groups(subgraphs)
+        if method in ("theta","k5knot"):
+            type_key_fn=_theta_type_key if method=="theta" else _k5knot_type_key
+            groups=(_theta_type_groups if method=="theta" else _k5knot_type_groups)(subgraphs)
             if len(groups)>1:
-                current_type=_theta_type_key(subgraphs[idx])
-                type_indices=[i for i,s in enumerate(subgraphs) if _theta_type_key(s)==current_type]
+                current_type=type_key_fn(subgraphs[idx])
+                type_indices=[i for i,s in enumerate(subgraphs) if type_key_fn(s)==current_type]
                 pos_in_type=(type_indices.index(idx)+1) if idx in type_indices else 1
                 text=f"instance {pos_in_type} of {len(type_indices)}"
                 if total>n:
@@ -785,6 +815,10 @@ def create_app(G=None, title="Graph Planarity Visualization", pdbid="", is_topol
                 text+=" — "+", ".join(evidence)
             if state.get('search_warnings'):
                 text+=" (search incomplete; see Find message)"
+        elif method=="k5knot":
+            knot=subgraphs[idx].graph.get('knotted_loop_knot')
+            if knot:
+                text+=f" — knotted loop: {knot}"
         if sources:
             text+=f" (found by {' and '.join(sources)})"
         if method=="k5contracted":
@@ -798,11 +832,13 @@ def create_app(G=None, title="Graph Planarity Visualization", pdbid="", is_topol
     def update_nav_labels(_version,idx):
         method=state.get('obs_method')
         name=FAMILY_LABELS.get(method)
-        if method=='theta':
-            subgraphs=state.get('multi_subgraphs') or []
-            if subgraphs and len(_theta_type_groups(subgraphs))>1:
-                t=_theta_type_key(subgraphs[(idx or 0)%len(subgraphs)])
-                return f"< Prev {t}",f"Next {t} >"
+        subgraphs=state.get('multi_subgraphs') or []
+        if method=='theta' and subgraphs and len(_theta_type_groups(subgraphs))>1:
+            t=_theta_type_key(subgraphs[(idx or 0)%len(subgraphs)])
+            return f"< Prev {t}",f"Next {t} >"
+        if method=='k5knot' and subgraphs and len(_k5knot_type_groups(subgraphs))>1:
+            t=_k5knot_type_key(subgraphs[(idx or 0)%len(subgraphs)])
+            return f"< Prev {t}",f"Next {t} >"
         return (f"< Prev {name}",f"Next {name} >") if name else ("< Prev","Next >")
 
     @app.callback(Output("graph-version","data",allow_duplicate=True),Output("subgraph-index","data",allow_duplicate=True),

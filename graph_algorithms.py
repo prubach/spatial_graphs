@@ -763,11 +763,21 @@ def find_knotted_k5_minors(graph, node_pos_3d=None, params=None, max_results=Non
     _cached_full = _cache_read(path)
     if _cached_full is not None and 'found' in _cached_full:
         _log(f'Knotted K_5 search: returning {len(_cached_full["found"])} cached results')
+        knot_types = _cached_full.get('found_knot_types')
+        if knot_types is None:
+            knot_types = _derive_k5knot_knot_types(
+                _cached_full['found'], base_key, pdbid, graph, node_pos_3d, params)
+            if knot_types is not None and len({k for k in knot_types if k}) > 1:
+                # Only persist for multi-type structures; single-type re-derivation is O(loops).
+                _cached_full['found_knot_types'] = knot_types
+                _cache_write(path, _cached_full)
         result = []
-        for entry in _cached_full['found']:
+        for i, entry in enumerate(_cached_full['found']):
             m = nx.Graph([(by_str[u], by_str[v]) for u, v in entry])
             m.graph['kind'] = 'K_5 minor'
             m.graph['sources'] = ['knotted loop']
+            if knot_types and i < len(knot_types) and knot_types[i]:
+                m.graph['knotted_loop_knot'] = knot_types[i]
             result.append(m)
         return result
     loops = find_knotted_loops(graph, node_pos_3d, params=params)
@@ -782,6 +792,7 @@ def find_knotted_k5_minors(graph, node_pos_3d=None, params=None, max_results=Non
         _log(f'Knotted K_5 search: resuming, {n_cached}/{len(loops)} loops already in cache')
     try:
         for i, lp in enumerate(loops):
+            knot = lp.get('knot', '?')
             key = ','.join(sorted(str(n) for n in lp['nodes']))
             if key in stored:
                 models = [nx.Graph([(by_str[u], by_str[v]) for u, v in edges]) for edges in stored[key]]
@@ -795,6 +806,7 @@ def find_knotted_k5_minors(graph, node_pos_3d=None, params=None, max_results=Non
                 if ek not in found:
                     model.graph['kind'] = 'K_5 minor'
                     model.graph['sources'] = ['knotted loop']
+                    model.graph['knotted_loop_knot'] = knot
                     found[ek] = model
                     if max_results is not None and len(found) >= max_results:
                         raise StopIteration
@@ -810,7 +822,8 @@ def find_knotted_k5_minors(graph, node_pos_3d=None, params=None, max_results=Non
     result = sorted(found.values(), key=lambda g: (g.number_of_nodes(), sorted(map(str, g.nodes()))))
     # Write compact final result and clean up per-loop partials.
     _cache_write(path, dict(params=dict(params or {}, kind='k5knot'),
-                            found=[[[str(u), str(v)] for u, v in m.edges()] for m in result]))
+                            found=[[[str(u), str(v)] for u, v in m.edges()] for m in result],
+                            found_knot_types=[m.graph.get('knotted_loop_knot') for m in result]))
     _loop_partial_delete(base_key, pdbid)
     return result
 class SearchResults(list):
@@ -1315,6 +1328,43 @@ def _cache_write(path, data):
         _cache_write_raw(info, data)
     except Exception as e:
         logging.warning('Could not write cache for %s: %s', info.get('cache_key', path), e)
+
+def _derive_k5knot_knot_types(found_edges, base_key, pdbid, graph, node_pos_3d, params):
+    """Derive knot types for existing compact-cache models using find_knotted_loops (+ per-loop partials
+    for multi-type structures). Returns a parallel list of knot-type strings, or None if unavailable."""
+    loops = find_knotted_loops(graph, node_pos_3d, params=params)
+    if not loops:
+        return None
+    all_knots = {lp.get('knot', '?') for lp in loops}
+    if len(all_knots) == 1:
+        # Fast path: every knotted loop has the same type — no edge-set matching needed.
+        return [next(iter(all_knots))] * len(found_edges)
+    # Multi-type: match each compact-cache model to the first loop that produced it.
+    stored = _loop_partial_read(base_key, pdbid)
+    if not stored:
+        return None
+    found_set_to_pos = {}
+    for i, edges in enumerate(found_edges):
+        ek = frozenset(frozenset(e) for e in edges)
+        found_set_to_pos[ek] = i
+    result = [None] * len(found_edges)
+    assigned = 0
+    for lp in loops:
+        if assigned >= len(found_edges):
+            break
+        knot = lp.get('knot', '?')
+        key = ','.join(sorted(str(n) for n in lp['nodes']))
+        if key not in stored:
+            continue
+        for edges in stored[key]:
+            ek = frozenset(frozenset(e) for e in edges)
+            pos = found_set_to_pos.get(ek)
+            if pos is not None and result[pos] is None:
+                result[pos] = knot
+                assigned += 1
+    _log(f'Knotted K_5 search: derived knot types for {assigned}/{len(found_edges)} cached models')
+    return result
+
 
 def _loop_partial_read(base_key, pdbid):
     """Read all per-loop minor/subdivision checkpoint rows from the partials table.
