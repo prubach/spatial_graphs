@@ -383,7 +383,8 @@ def create_app(G=None, title="Graph Planarity Visualization", pdbid="", is_topol
     def report_availability(_version,_interval):
         try:
             error=state.get('report_write_error')
-            report=structure_reports.load_report(state['G'],state.get('node_pos_3d'),state.get('graph_params',{}))
+            # Metadata only: the full report can be gigabytes (e.g. 4DOU's K_5 section) and this runs every 10 s.
+            report=structure_reports.report_summary(state['G'],state.get('node_pos_3d'),state.get('graph_params',{}))
             if report is None:
                 return True,True,(f"Report update failed: {error}" if error else
                                   "No matching report yet; find subgraphs or knotted loops to create one.")
@@ -400,9 +401,8 @@ def create_app(G=None, title="Graph Planarity Visualization", pdbid="", is_topol
                     return False,True,"Report PDF could not be updated."
             incomplete=sum(s['status'] != 'complete' for s in report['sections'].values())
             text=f"Report available ({incomplete} incomplete or missing sections)." if incomplete else "Report available."
-            warnings=sum(bool(s.get('search_warnings') or s.get('latest_error')) or any(
-                analysis.get('latest_error') for entry in s.get('results', [])
-                for analysis in entry.get('analysis', {}).values()) for s in report['sections'].values())
+            warnings=sum(bool(s.get('search_warnings') or s.get('latest_error') or
+                              (s.get('summary') or {}).get('analysis_warnings')) for s in report['sections'].values())
             if warnings:
                 text+=f" {warnings} section(s) have warnings about a later attempt."
             if error:
@@ -417,7 +417,7 @@ def create_app(G=None, title="Graph Planarity Visualization", pdbid="", is_topol
     def download_report(_json_clicks,_pdf_clicks):
         try:
             graph,positions,params=state['G'],state.get('node_pos_3d'),state.get('graph_params',{})
-            report=structure_reports.load_report(graph,positions,params)
+            report=structure_reports.report_summary(graph,positions,params)
             if report is None or not any(s['status'] in ('complete','partial') for s in report['sections'].values()):
                 return no_update,"No matching report."
             if ctx.triggered_id=='report-json-btn':

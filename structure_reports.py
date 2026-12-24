@@ -223,6 +223,137 @@ def _pdf_status_style(status):
     return '#475569', '#edf1f5'
 
 
+def _theta_type_texts(g):
+    """(topoly, knotpy, Yamada, constituent) labels of one theta result, as shown in the PDF table."""
+    if 'theta_classification_error' in g:
+        err = str(g['theta_classification_error'])
+        tc_text = f'error: {err[:80]}{"…" if len(err) > 80 else ""}'
+    elif 'theta_classification' not in g:
+        tc_text = 'not classified'
+    else:
+        tc = g['theta_classification']
+        tc_name = tc.get('name')
+        if tc_name:
+            tc_text = f"{tc.get('chirality') or ''}{tc_name}"
+        else:
+            raw = tc.get('raw') or ''
+            tc_text = f'unlisted: {raw}' if raw else 'unlisted'
+    kpy = g.get('knotpy_classification')
+    if kpy is None:
+        kpy_text = '—'
+    elif kpy.get('name'):
+        kpy_text = f"{kpy.get('chirality') or ''}{kpy['name']}"
+    elif kpy.get('polynomial'):
+        poly = kpy['polynomial']
+        kpy_text = poly if len(poly) <= 100 else poly[:97] + '…'
+    else:
+        kpy_text = '—'
+    yam = g.get('yamada_classification')
+    if yam is None:
+        yam_text = '—'
+    elif yam.get('name'):
+        yam_text = f"{yam.get('chirality') or ''}{yam['name']}"
+    else:
+        yam_text = 'too many crossings' if yam.get('raw') == 'TMC' else 'unlisted'
+    kc = g.get('knotted_constituent')
+    return tc_text, kpy_text, yam_text, (kc['knot'] if kc else '—')
+
+
+def _section_summary(key, section):
+    """Compact aggregates of a section's results: everything the PDF and the status line need.
+
+    Stored in report-meta.json so status checks and PDFs never load the (possibly huge) results."""
+    results = section.get('results')
+    return None if results is None else _summarize_results(key, results)
+
+
+def _summarize_results(key, results):
+    """Single pass over `results` (any iterable, so huge sections can be streamed)."""
+    count = 0
+    knot_types, theta_types = Counter(), Counter()
+    views = {view: {'statuses': Counter(), 'errors': Counter(), 'analyzed': 0, 'loops': 0, 'without': 0,
+                    'types': Counter()} for view in ('original', 'simplified')}
+    for entry in results:
+        count += 1
+        if key == 'knotted_loops':
+            knot_types[entry['knot']] += 1
+            continue
+        if key == 'theta':
+            theta_types[_theta_type_texts(entry['graph'])] += 1
+        for view, acc in views.items():
+            a = entry.get('analysis', {}).get(view, {})
+            acc['statuses'][a.get('status', 'not_precomputed')] += 1
+            if a.get('latest_error'):
+                acc['errors'][str(a['latest_error'])] += 1
+            if a.get('status') in ('complete', 'partial') and 'knotted_loops' in a:
+                loops = a['knotted_loops']
+                acc['analyzed'] += 1
+                acc['loops'] += len(loops)
+                acc['without'] += not loops
+                acc['types'].update({loop['knot'] for loop in loops})
+    summary = {'results': count}
+    if key == 'knotted_loops':
+        summary['knot_types'] = dict(knot_types)
+        return summary
+    if key == 'theta':
+        summary['theta_types'] = [[*texts, n] for texts, n in theta_types.items()]
+    summary['views'] = {view: {'statuses': dict(acc['statuses']), 'errors': dict(acc['errors']),
+                               'knot_analysis': {'analyzed': acc['analyzed'], 'loops': acc['loops'],
+                                                 'without': acc['without'], 'types': dict(acc['types'])}}
+                        for view, acc in views.items()}
+    summary['analysis_warnings'] = any(acc['errors'] for acc in views.values())
+    return summary
+
+
+def _stream_section_meta(location, key):
+    """report-meta.json entry of a section file, computed while decoding one result at a time
+    (peak memory ~ the file's text instead of all its parsed objects)."""
+    path = _section_path(location, key)
+    with open(path, 'rb') as f:
+        text = gzip.decompress(f.read()).decode()
+    decoder = json.JSONDecoder()
+    ws = re.compile(r'[ \t\n\r]*')
+    pos = ws.match(text, 0).end()
+    if text[pos] != '{':
+        raise ValueError(f'{path} is not a JSON object')
+    meta, summary = {}, None
+    pos = ws.match(text, pos + 1).end()
+    while text[pos] != '}':
+        name, pos = decoder.raw_decode(text, pos)
+        pos = ws.match(text, pos).end()
+        if text[pos] != ':':
+            raise ValueError(f'Malformed section file {path}')
+        pos = ws.match(text, pos + 1).end()
+        if name == 'results' and text[pos] == '[':
+            def entries():
+                nonlocal pos
+                pos = ws.match(text, pos + 1).end()
+                while text[pos] != ']':
+                    entry, pos = decoder.raw_decode(text, pos)
+                    yield entry
+                    pos = ws.match(text, pos).end()
+                    if text[pos] == ',':
+                        pos = ws.match(text, pos + 1).end()
+                pos += 1
+            summary = _summarize_results(key, entries())
+        else:
+            meta[name], pos = decoder.raw_decode(text, pos)
+        pos = ws.match(text, pos).end()
+        if text[pos] == ',':
+            pos = ws.match(text, pos + 1).end()
+    if summary is not None:
+        meta['summary'] = summary
+    return meta
+
+
+def _section_meta(key, section):
+    """Section entry of report-meta.json: everything except the results, plus their summary."""
+    meta = {f: d for f, d in section.items() if f != 'results'}
+    if 'results' in section:
+        meta['summary'] = _section_summary(key, section)
+    return meta
+
+
 def _pdf_bytes(report):
     from io import BytesIO
     from reportlab.lib import colors
@@ -302,12 +433,12 @@ def _pdf_bytes(report):
         for warning in section.get('search_warnings', []):
             body.append(Paragraph(f'<font color="#9b2727"><b>Latest search limitation:</b> '
                                   f'{escape(str(warning))}</font>', body_style))
-        if 'results' not in section:
+        summary = _section_summary(key, section) if 'results' in section else section.get('summary')
+        if summary is None:
             continue
-        results = section['results']
-        body.append(paragraph('Results found:', str(len(results))))
+        body.append(paragraph('Results found:', str(summary['results'])))
         if key == 'knotted_loops':
-            labels = Counter(loop['knot'] for loop in results)
+            labels = summary.get('knot_types') or {}
             if labels:
                 body.append(paragraph('Knot types:', ', '.join(
                     f'{label}: {count}' for label, count in sorted(labels.items()))))
@@ -318,43 +449,7 @@ def _pdf_bytes(report):
                                         spaceAfter=0)
             hdr_style = ParagraphStyle('ThetaHdr', parent=cell_style, fontName='Helvetica-Bold')
             COL_W = [36, 125, 169, 125, 85]
-            type_counts = {}
-            for entry in results:
-                g = entry['graph']
-                if 'theta_classification_error' in g:
-                    err = str(g['theta_classification_error'])
-                    tc_text = f'error: {err[:80]}{"…" if len(err) > 80 else ""}'
-                elif 'theta_classification' not in g:
-                    tc_text = 'not classified'
-                else:
-                    tc = g['theta_classification']
-                    tc_name = tc.get('name')
-                    if tc_name:
-                        tc_text = f"{tc.get('chirality') or ''}{tc_name}"
-                    else:
-                        raw = tc.get('raw') or ''
-                        tc_text = f'unlisted: {raw}' if raw else 'unlisted'
-                kpy = g.get('knotpy_classification')
-                if kpy is None:
-                    kpy_text = '—'
-                elif kpy.get('name'):
-                    kpy_text = f"{kpy.get('chirality') or ''}{kpy['name']}"
-                elif kpy.get('polynomial'):
-                    poly = kpy['polynomial']
-                    kpy_text = poly if len(poly) <= 100 else poly[:97] + '…'
-                else:
-                    kpy_text = '—'
-                yam = g.get('yamada_classification')
-                if yam is None:
-                    yam_text = '—'
-                elif yam.get('name'):
-                    yam_text = f"{yam.get('chirality') or ''}{yam['name']}"
-                else:
-                    yam_text = 'too many crossings' if yam.get('raw') == 'TMC' else 'unlisted'
-                kc = g.get('knotted_constituent')
-                kc_text = kc['knot'] if kc else '—'
-                key_tuple = (tc_text, kpy_text, yam_text, kc_text)
-                type_counts[key_tuple] = type_counts.get(key_tuple, 0) + 1
+            type_counts = {tuple(row[:4]): row[4] for row in summary.get('theta_types', [])}
             if type_counts:
                 tbl_rows = [[Paragraph(h, hdr_style)
                              for h in ('Count', 'Topoly', 'knotpy', 'Yamada (UIUC)', 'Constituent')]]
@@ -378,30 +473,25 @@ def _pdf_bytes(report):
                     ('BOTTOMPADDING', (0, 0), (-1, -1), 2),
                 ]))
                 body.append(tbl)
-        if key != 'knotted_loops' and results:
+        if key != 'knotted_loops' and summary['results']:
             for view in ('original', 'simplified'):
-                statuses = Counter(entry.get('analysis', {}).get(view, {}).get('status', 'not_precomputed')
-                                   for entry in results)
+                info = summary['views'][view]
                 body.append(Paragraph(f"<b>{view.capitalize()} analyses:</b> " + ', '.join(
-                    f"{status_label(status)}: {count}" for status, count in sorted(statuses.items())),
+                    f"{status_label(status)}: {count}" for status, count in sorted(info['statuses'].items())),
                     body_style))
-                analyses = [entry.get('analysis', {}).get(view, {}) for entry in results]
-                errors = Counter(str(analysis['latest_error']) for analysis in analyses
-                                 if analysis.get('latest_error'))
+                errors = info['errors']
                 if errors:
                     body.append(Paragraph(
                         f'<font color="#9b2727"><b>Latest {view} analysis failures:</b> '
                         + escape('; '.join(f'{error}: {count}' for error, count in sorted(errors.items())))
                         + '</font>', body_style))
-                completed = [analysis for analysis in analyses
-                             if analysis.get('status') in ('complete', 'partial') and 'knotted_loops' in analysis]
-                if completed:
-                    counts, loop_count, without_knots = _subgraph_knot_summary(completed)
-                    types = ', '.join(f'{label}: {count}' for label, count in sorted(counts.items())) or 'none'
-                    summary = (f"{view.capitalize()} knot analysis ({len(completed)} analyzed): "
-                               f"{loop_count} knotted loops; {without_knots} without knotted loops. "
-                               f"Subgraphs by knot type: {types}.")
-                    body.append(Paragraph(escape(summary), body_style))
+                ka = info['knot_analysis']
+                if ka['analyzed']:
+                    types = ', '.join(f'{label}: {count}' for label, count in sorted(ka['types'].items())) or 'none'
+                    summary_text = (f"{view.capitalize()} knot analysis ({ka['analyzed']} analyzed): "
+                                    f"{ka['loops']} knotted loops; {ka['without']} without knotted loops. "
+                                    f"Subgraphs by knot type: {types}.")
+                    body.append(Paragraph(escape(summary_text), body_style))
 
     def footer(canvas, doc):
         canvas.saveState()
@@ -500,6 +590,149 @@ def _migrate_sections(report):
     return changed
 
 
+def _migrate_monolithic(location, graph, positions, params):
+    """Split a legacy monolithic report into section files + report-meta.json (once). Returns the
+    meta, or None if there is no readable monolithic report."""
+    full_report = _read_report(graph, positions, params)  # None if the file is > 50 MB compressed
+    if full_report is None:
+        return None
+    _migrate_sections(full_report)
+    for k, section in full_report['sections'].items():
+        if k in SECTIONS and not os.path.isfile(_section_path(location, k)):
+            _write_section_file(location, k, section)
+    skeleton = {fld: v for fld, v in full_report.items() if fld != 'sections'}
+    skeleton['sections'] = {k: _section_meta(k, sec) for k, sec in full_report['sections'].items()}
+    _write_report_meta(location, skeleton)
+    return skeleton
+
+
+def _ensure_meta(location, graph, positions, params):
+    """report-meta.json for `location`, creating or completing it (caller holds the report lock).
+
+    Sections written before summaries existed get theirs computed once here; this is the only place
+    that may read a large section file, and it does so one section at a time."""
+    skeleton = _read_report_meta(location)
+    if skeleton is None:
+        skeleton = _migrate_monolithic(location, graph, positions, params) or \
+            _build_report_skeleton(graph, positions, params)
+    changed = False
+    for k in SECTIONS:
+        meta = skeleton['sections'].get(k)
+        if meta is not None and 'summary' in meta or not os.path.isfile(_section_path(location, k)):
+            continue
+        if k == 'theta':  # the only section with pending migrations; small
+            section = _read_section_file(location, k)
+            if section is None:
+                continue
+            _migrate_section(k, section)
+            skeleton['sections'][k] = _section_meta(k, section)
+            del section
+        else:
+            try:
+                skeleton['sections'][k] = _stream_section_meta(location, k)
+            except (OSError, ValueError, KeyError, TypeError) as e:
+                log.warning('Could not summarize report section %s in %s: %s', k, location, e)
+                continue
+        changed = True
+    if changed or not os.path.isfile(_meta_path(location)):
+        _write_report_meta(location, skeleton)
+    return skeleton
+
+
+def _meta_complete(location, skeleton):
+    return all('summary' in (skeleton['sections'].get(k) or {}) or not os.path.isfile(_section_path(location, k))
+               for k in SECTIONS)
+
+
+def report_summary(graph, positions, params):
+    """Report metadata (per-section status, warnings and result summaries, no results), or None.
+
+    Cheap: reads only report-meta.json once it is complete. Use this for status displays."""
+    location = report_location(graph, positions, params)
+    if location is None or not os.path.isdir(location):
+        return None
+    skeleton = _read_report_meta(location)
+    if skeleton is None or not _meta_complete(location, skeleton):
+        if skeleton is None and not os.path.isfile(os.path.join(location, 'latest.json')):
+            return None
+        with open(os.path.join(location, '.lock'), 'a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            skeleton = _ensure_meta(location, graph, positions, params)
+    if skeleton.get('graph_identity') != graph_identity(graph, positions, params):
+        raise ValueError('Report does not match the loaded graph')
+    return skeleton
+
+
+def _meta_digest(skeleton):
+    return hashlib.sha256(json.dumps(skeleton, sort_keys=True, separators=(',', ':'),
+                                     allow_nan=False).encode()).hexdigest()
+
+
+def _write_pdf_from_meta(location, skeleton):
+    """Write the PDF from report-meta.json alone; the full JSON is built on demand (report_json_path)."""
+    try:
+        with open(os.path.join(location, 'latest.json'), encoding='utf-8') as f:
+            prev_digest = json.load(f).get('digest')
+    except (FileNotFoundError, json.JSONDecodeError):
+        prev_digest = None
+    digest = _meta_digest(skeleton)
+    report = {**skeleton, 'generated_at': datetime.now(timezone.utc).isoformat()}
+    _atomic_write(os.path.join(location, f'{digest}.v{PDF_VERSION}.pdf'), _pdf_bytes(report))
+    _atomic_write(os.path.join(location, 'latest.json'),
+                  json.dumps({'version': VERSION, 'digest': digest, 'pdf_version': PDF_VERSION,
+                              'gzipped': True, 'json_stale': True}).encode())
+    _prune_old_reports(location, {digest} | ({prev_digest} if prev_digest else set()))
+
+
+def _mark_report_stale(location):
+    """Sections changed without a new PDF: the downloadable JSON must be rebuilt before it is served."""
+    path = os.path.join(location, 'latest.json')
+    try:
+        with open(path, encoding='utf-8') as f:
+            manifest = json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return
+    if not manifest.get('json_stale'):
+        manifest['json_stale'] = True
+        _atomic_write(path, json.dumps(manifest).encode())
+
+
+def _build_json(location, skeleton, digest):
+    """Stream the full report JSON (gzipped) from the section files without parsing them: memory use
+    stays small however large the sections are. Returns the SHA-256 of the uncompressed JSON."""
+    import shutil
+    sha = hashlib.sha256()
+    fd, tmp = tempfile.mkstemp(prefix='.report-', dir=location)
+    os.close(fd)
+    try:
+        with gzip.open(tmp, 'wb', compresslevel=6) as out:
+            def emit(data):
+                sha.update(data)
+                out.write(data)
+            head = {k: v for k, v in skeleton.items() if k != 'sections'}
+            head['generated_at'] = datetime.now(timezone.utc).isoformat()
+            emit(json.dumps(head, separators=(',', ':'), allow_nan=False)[:-1].encode() + b',"sections":{')
+            for i, (k, meta) in enumerate(skeleton['sections'].items()):
+                emit((',' if i else '').encode() + json.dumps(k).encode() + b':')
+                path = _section_path(location, k)
+                if os.path.isfile(path):
+                    with gzip.open(path, 'rb') as src:
+                        while True:
+                            chunk = src.read(1 << 20)
+                            if not chunk:
+                                break
+                            emit(chunk)
+                else:
+                    emit(json.dumps({f: d for f, d in meta.items() if f != 'summary'},
+                                    separators=(',', ':'), allow_nan=False).encode())
+            emit(b'}}')
+        os.replace(tmp, os.path.join(location, digest + '.json.gz'))
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+    return sha.hexdigest()
+
+
 def _update_section(graph, positions, params, key, update, generate_pdf=True):
     if key not in SECTIONS:
         raise ValueError(f'Unknown report section: {key}')
@@ -510,30 +743,10 @@ def _update_section(graph, positions, params, key, update, generate_pdf=True):
     with open(os.path.join(location, '.lock'), 'a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
 
-        # Fast path: read only this section's file (avoids loading large monolithic reports).
+        # Only this section's file and the small report-meta.json are read: other sections can be huge
+        # (4DOU's K_5 section is >1 GB of JSON) and must not be loaded for an unrelated update.
+        skeleton = _ensure_meta(location, graph, positions, params)
         old_section = _read_section_file(location, key)
-        skeleton = _read_report_meta(location)
-
-        # First use for this key: migrate from monolithic report if it is small enough.
-        if old_section is None:
-            full_report = _read_report(graph, positions, params)  # returns None if file > 50 MB
-            if full_report is not None:
-                _migrate_sections(full_report)
-                for k in SECTIONS:
-                    if k in full_report['sections'] and not os.path.isfile(_section_path(location, k)):
-                        _write_section_file(location, k, full_report['sections'][k])
-                old_section = full_report['sections'].get(key, {})
-                if skeleton is None:
-                    skeleton = {fld: v for fld, v in full_report.items() if fld != 'sections'}
-                    skeleton['sections'] = {
-                        n: {f: d for f, d in s.items() if f != 'results'}
-                        for n, s in full_report['sections'].items()
-                    }
-                    _write_report_meta(location, skeleton)
-
-        if skeleton is None:
-            skeleton = _build_report_skeleton(graph, positions, params)
-            _write_report_meta(location, skeleton)
 
         title, limits = SECTIONS[key]
         _migrate_section(key, old_section or {})
@@ -546,14 +759,14 @@ def _update_section(graph, positions, params, key, update, generate_pdf=True):
         # Write section file (only this section — fast regardless of report size).
         _write_section_file(location, key, section)
 
-        # Keep skeleton metadata current (status/count, no results).
-        skeleton['sections'][key] = {f: d for f, d in section.items() if f != 'results'}
+        # Keep skeleton metadata current (status, no results, plus a summary of the results).
+        skeleton['sections'][key] = _section_meta(key, section)
         _write_report_meta(location, skeleton)
 
-        # Write the monolithic JSON + PDF only when explicitly requested (expensive for large reports).
         if generate_pdf:
-            full_report = _assemble_full_report(location, skeleton)
-            _write_report(location, full_report, generate_pdf=True)
+            _write_pdf_from_meta(location, skeleton)
+        else:
+            _mark_report_stale(location)
 
 def publish_section(graph, positions, params, key, section, generate_pdf=True):
     """Atomically publish a JSON/PDF pair, merging previously completed sections."""
@@ -693,7 +906,8 @@ def _report_manifest(graph, positions, params):
 
 
 def report_paths(graph, positions, params):
-    load_report(graph, positions, params)
+    """{'pdf': path, 'json': path or None} of the current report, or None if its PDF is missing or
+    outdated (refresh_pdf makes one). The JSON is None until report_json_path has built it."""
     found = _report_manifest(graph, positions, params)
     if found is None:
         return None
@@ -701,22 +915,35 @@ def report_paths(graph, positions, params):
     if manifest.get('pdf_version') != PDF_VERSION:
         return None
     digest = manifest['digest']
+    pdf = os.path.join(location, f'{digest}.v{PDF_VERSION}.pdf')
+    if not os.path.isfile(pdf):
+        return None
     json_path, _ = _json_path_for_manifest(location, manifest)
-    paths = {'json': json_path,
-             'pdf': os.path.join(location, f'{digest}.v{PDF_VERSION}.pdf')}
-    if not all(os.path.isfile(path) for path in paths.values()):
-        raise ValueError('Incomplete report files')
-    return paths
+    return {'pdf': pdf, 'json': None if manifest.get('json_stale') or not os.path.isfile(json_path) else json_path}
 
 
 def report_json_path(graph, positions, params):
-    load_report(graph, positions, params)
-    found = _report_manifest(graph, positions, params)
-    if found is None:
+    """Path of the full report JSON, building it from the section files first if it is outdated."""
+    location = report_location(graph, positions, params)
+    if location is None or not os.path.isdir(location):
         return None
-    location, manifest = found
-    path, _ = _json_path_for_manifest(location, manifest)
-    return path
+    with open(os.path.join(location, '.lock'), 'a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        found = _report_manifest(graph, positions, params)
+        if found is not None:
+            _, manifest = found
+            path, _ = _json_path_for_manifest(location, manifest)
+            if not manifest.get('json_stale') and os.path.isfile(path):
+                return path
+        skeleton = _ensure_meta(location, graph, positions, params)
+        if found is None or found[1].get('pdf_version') != PDF_VERSION:
+            _write_pdf_from_meta(location, skeleton)
+        _, manifest = _report_manifest(graph, positions, params)
+        manifest['json_sha256'] = _build_json(location, skeleton, manifest['digest'])
+        manifest['gzipped'] = True
+        manifest['json_stale'] = False
+        _atomic_write(os.path.join(location, 'latest.json'), json.dumps(manifest).encode())
+        return os.path.join(location, manifest['digest'] + '.json.gz')
 
 
 def _json_path_for_manifest(location, manifest):
@@ -748,7 +975,7 @@ def _read_report(graph, positions, params):
     with open(path, 'rb') as f:
         raw = f.read()
     json_bytes = gzip.decompress(raw) if gzipped else raw
-    if hashlib.sha256(json_bytes).hexdigest() != manifest['digest']:
+    if hashlib.sha256(json_bytes).hexdigest() != manifest.get('json_sha256', manifest['digest']):
         log.warning("Report file %s is corrupted (digest mismatch); treating as unavailable", path)
         return None
     report = json.loads(json_bytes)
@@ -802,15 +1029,14 @@ def refresh_pdf(graph, positions, params):
         return False
     with open(os.path.join(location, '.lock'), 'a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        report = _read_report(graph, positions, params)
-        if report is None:
+        if _read_report_meta(location) is None and _report_manifest(graph, positions, params) is None:
             return False
-        if _migrate_sections(report):
-            _write_report(location, report)
-            return True
-        _, manifest = _report_manifest(graph, positions, params)
-        digest = manifest['digest']
-        _atomic_write(os.path.join(location, f'{digest}.v{PDF_VERSION}.pdf'), _pdf_bytes(report))
-        manifest['pdf_version'] = PDF_VERSION
-        _atomic_write(os.path.join(location, 'latest.json'), json.dumps(manifest).encode())
+        skeleton = _ensure_meta(location, graph, positions, params)
+        # Apply pending migrations (only the small theta section has any).
+        section = _read_section_file(location, 'theta')
+        if section is not None and _migrate_section('theta', section):
+            _write_section_file(location, 'theta', section)
+            skeleton['sections']['theta'] = _section_meta('theta', section)
+        _write_report_meta(location, skeleton)
+        _write_pdf_from_meta(location, skeleton)
         return True
