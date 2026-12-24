@@ -13,6 +13,15 @@ import topoly as tp
 from topoly.params import OutputType
 from ogdf_python import *
 
+# ogdf_python loads cppyy, which installs ROOT's crash handlers for SIGSEGV/SIGABRT/...: after a crash in
+# native code they fork a backtrace dumper, juggle file descriptors and let the process run on with a
+# corrupted heap (sockets of other threads get "Bad file descriptor", memory grows, malloc aborts later).
+# Restore the default handlers so a native crash fails fast instead.
+try:
+    cppyy.gbl.gSystem.ResetSignals()
+except Exception as _e:
+    logging.getLogger(__name__).warning('Could not reset cppyy signal handlers: %s', _e)
+
 def create_graph(seed=42,n_cliques=5,n_bicliques=6,n_random_edges=10):
     random.seed(seed)
     G=nx.Graph()
@@ -997,49 +1006,101 @@ def simplify_subgraph_topoly(selected_graph, node_pos_3d=None, method='kmt'):
     return simp_g
 log = logging.getLogger(__name__)
 HOMFLY_TIMEOUT = 1200
-try:
-    from topoly.topoly_homfly_full import homfly_coords as _homfly_coords
-except ImportError:
-    _homfly_coords = None
-    log.warning('topoly.topoly_homfly_full is missing from the installed topoly: HOMFLY falls back to '
-                'tp.homfly(), which is not thread-safe, so its calls are serialized (slow). '
-                'Install a topoly build that includes topoly_homfly_full.')
-# tp.homfly() shares global state in its C code; concurrent calls corrupt the heap and file descriptors.
-_HOMFLY_FALLBACK_LOCK = threading.Lock()
+# HOMFLY runs in separate worker processes (homfly_worker.py): topoly's C code can segfault, is not
+# thread-safe and can allocate without bound on some loops. A crash or runaway loop then only costs that
+# loop (reported as inconclusive) instead of corrupting the server's heap and file descriptors.
+# Memory: every worker is capped at HOMFLY_WORKER_MAX_GB, and the number of workers is chosen so that all
+# of them together stay within HOMFLY_MEMORY_BUDGET_GB.
+HOMFLY_WORKER_MAX_GB = float(os.environ.get('HOMFLY_WORKER_MAX_GB', 3))
+HOMFLY_MEMORY_BUDGET_GB = float(os.environ.get('HOMFLY_MEMORY_BUDGET_GB', 42))
+HOMFLY_WORKER_TASKS = 2000  # recycle a worker after this many loops (returns leaked C memory to the OS)
+HOMFLY_WORKERS = max(1, min(int(os.environ.get('HOMFLY_WORKERS') or max(1, (os.cpu_count() or 2) - 2)),
+                            int(HOMFLY_MEMORY_BUDGET_GB // max(HOMFLY_WORKER_MAX_GB, 0.1))))
+
+
+class _HomflyWorker:
+    """One persistent `homfly_worker.py --serve` process."""
+    def __init__(self):
+        import subprocess, sys
+        env = dict(os.environ, HOMFLY_WORKER_MAX_BYTES=str(int(HOMFLY_WORKER_MAX_GB * 2**30)))
+        script = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'homfly_worker.py')
+        self.proc = subprocess.Popen([sys.executable, script, '--serve'], stdin=subprocess.PIPE,
+                                     stdout=subprocess.PIPE, env=env, close_fds=True)
+        self.tasks = 0
+        if self.proc.stdout.read(1) != b'R':
+            self.close()
+            raise RuntimeError('HOMFLY worker failed to start')
+
+    def run(self, chain, tries, timeout):
+        """Result of one HOMFLY call; raises RuntimeError if the worker died or timed out."""
+        import pickle
+        timer = threading.Timer(timeout, self.proc.kill) if timeout else None
+        if timer:
+            timer.daemon = True
+            timer.start()
+        try:
+            pickle.dump(([[float(c) for c in p] for p in chain], tries), self.proc.stdin)
+            self.proc.stdin.flush()
+            result = pickle.load(self.proc.stdout)
+        except (EOFError, OSError, pickle.UnpicklingError) as e:
+            self.close()
+            raise RuntimeError(f'HOMFLY worker died (exit code {self.proc.returncode})') from e
+        finally:
+            if timer:
+                timer.cancel()
+        self.tasks += 1
+        return result
+
+    def close(self):
+        for f in (self.proc.stdin, self.proc.stdout):
+            try:
+                f.close()
+            except OSError:
+                pass
+        if self.proc.poll() is None:
+            self.proc.kill()
+        self.proc.wait()
+
+
+class _HomflyPool:
+    """Bounded set of HOMFLY worker processes shared by all threads of the app."""
+    def __init__(self, size):
+        import queue
+        self.slots = queue.Queue()
+        for _ in range(size):
+            self.slots.put(None)  # workers start lazily
+
+    def run(self, chain, tries, timeout=HOMFLY_TIMEOUT):
+        worker = self.slots.get()
+        try:
+            if worker is None:
+                worker = _HomflyWorker()
+            try:
+                return worker.run(chain, tries, timeout)
+            except RuntimeError as e:
+                worker = None
+                log.warning('HOMFLY of a %d-point loop failed in its worker process: %s', len(chain), e)
+                return None
+        finally:
+            if worker is not None and worker.tasks >= HOMFLY_WORKER_TASKS:
+                worker.close()
+                worker = None
+            self.slots.put(worker)
+
+
+_homfly_pool = None
+_homfly_pool_lock = threading.Lock()
+
+
 def _isolated_homfly(chain, tries=None):
-    # Fast path: GIL-free C/C++ pipeline (FindLinkHomflyCode + LMKNOT without holding the GIL),
-    # enabling true CPU parallelism with ThreadPoolExecutor.
-    _tries = tries or 500
-    try:
-        if _homfly_coords is None:
-            raise ImportError
-        emcode, poly = _homfly_coords(chain, _tries)
-        if poly is None:
-            raise RuntimeError("homfly_coords returned None")
-        # Empty emcode = unknot (no crossings)
-        if not emcode or poly == '[[1]]':
-            return {'0_1': 1.0}
-        # Convert raw LMKNOT polynomial to knot name via topoly's dictionary
-        from topoly.invariants import translate_polvalues
-        from topoly.params import Translate
-        poly_key = poly.replace('\n', '|')
-        knot_name = translate_polvalues(
-            poly_key, 'Homfly', translate=Translate.YES,
-            chiral=True, minimal=True, external_dictionary='')
-        return {knot_name: 1.0} if knot_name else {poly_key: 1.0}
-    except ImportError:
-        pass
-    except Exception:
-        pass
-    # Fallback: full tp.homfly() path (holds GIL throughout; works with ProcessPoolExecutor)
-    try:
-        with _HOMFLY_FALLBACK_LOCK:
-            res = tp.homfly(chain, closure=tp.Closure.CLOSED, run_parallel=False, chiral=True, hide_trivial=False)
-        if isinstance(res, str):
-            return {res: 1.0} if res else None
-        return res or None
-    except Exception:
-        return None
+    """HOMFLY of a closed chain as {knot: probability}, or None if it failed, computed in a worker
+    process. Safe to call from many threads: at most HOMFLY_WORKERS loops are computed at once."""
+    global _homfly_pool
+    if _homfly_pool is None:
+        with _homfly_pool_lock:
+            if _homfly_pool is None:
+                _homfly_pool = _HomflyPool(HOMFLY_WORKERS)
+    return _homfly_pool.run(chain, tries or 500)
 def _evaluate_subgraph_knot_worker(arcs_4d, node_coords_list, tries=500):
     loops = []
     try:
