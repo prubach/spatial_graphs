@@ -14,7 +14,7 @@ from dash import Dash, Input, Output, State, ctx, dcc, html, no_update
 from dash.exceptions import PreventUpdate
 
 from theta_classification import (cached_theta_classification, find_knotted_thetas,
-                                   is_theta_graph, load_knotted_thetas_from_cache)
+                                   is_theta_graph, knotted_thetas_search_key, load_knotted_thetas_from_cache)
 from graph_algorithms import (
     HOMFLY_TIMEOUT,
     KNOT_CACHE_DIR,
@@ -103,6 +103,18 @@ def contraction_warning(count, pairs):
     return f" WARNING: {count} cycle(s) changed classification (original → contracted: {labels})."
 
 
+# Knotted theta searches can take hours: they run in background threads registered here by search key,
+# so reloading a structure reattaches to its running search instead of starting a second one.
+_THETA_JOBS={}
+_THETA_JOBS_LOCK=threading.Lock()
+def _theta_search_message(job):
+    p=job.get('progress',{})
+    if not p:
+        return "Searching for knotted theta curves in the background..."
+    resumed=" (resumed from a checkpoint)" if p.get('resumed') else ""
+    return (f"Searching for knotted theta curves in the background{resumed}: {p.get('examined',0)} candidates "
+            f"in {p.get('cycles',0)} cycles examined, {p.get('found',0)} knotted found so far "
+            "(progress is saved every minute; you can leave and come back).")
 def create_app(G=None, title="Graph Planarity Visualization", pdbid="", is_topoly=False):
     if G is None:
         if pdbid:
@@ -851,20 +863,27 @@ def create_app(G=None, title="Graph Planarity Visualization", pdbid="", is_topol
         _loaded_from_cache=False
         if ctx.triggered_id=="theta-search-poll":
             job=state.get('theta_job')
-            if not job or job['graph'] is not state['G']:
+            if not job:
                 return no_update,no_update,no_update,no_update,no_update,True
             if job['running']:
-                return no_update,no_update,no_update,no_update,no_update,False
+                return no_update,no_update,no_update,no_update,_theta_search_message(job),False
             state['theta_job']=None
             if job.get('error'):
                 return no_update,no_update,no_update,no_update,f"Knotted theta search failed: {job['error']}",True
             method="theta"
-            res=compute_obstructions(job['graph'],state['pos'],method,theta_results=job['result'])
+            result=job['result']
+            if job['graph'] is not state['G']:
+                # Started by an earlier load of this structure: rebuild the thetas on the current graph.
+                try:
+                    result=load_knotted_thetas_from_cache(state['G']) or result
+                except Exception:
+                    pass
+            res=compute_obstructions(state['G'],state['pos'],method,theta_results=result)
         elif ctx.triggered_id=="find-theta-btn":
-            existing=state.get('theta_job')
-            if existing and existing['running'] and existing['graph'] is state['G']:
-                raise PreventUpdate
             graph=state['G']
+            existing=state.get('theta_job')
+            if existing and existing['running'] and existing['graph'] is graph:
+                raise PreventUpdate
             positions=state.get('node_pos_3d')
             params=dict(state.get('graph_params',{}))
             try:
@@ -877,17 +896,26 @@ def create_app(G=None, title="Graph Planarity Visualization", pdbid="", is_topol
                 _loaded_from_cache=True
                 res=compute_obstructions(graph,state['pos'],method,theta_results=_from_cache)
             else:
-                job={'graph':graph,'running':True}
+                key=knotted_thetas_search_key(graph)
+                with _THETA_JOBS_LOCK:
+                    job=_THETA_JOBS.get(key) if key else None
+                    if job is None or not job['running']:
+                        job={'graph':graph,'running':True,'progress':{}}
+                        if key:
+                            _THETA_JOBS[key]=job
+                        def search(job=job,key=key):
+                            try:
+                                job['result']=find_knotted_thetas(graph,positions,params,progress=job['progress'])
+                            except Exception as e:
+                                job['error']=str(e)
+                            finally:
+                                job['running']=False
+                                with _THETA_JOBS_LOCK:
+                                    if _THETA_JOBS.get(key) is job:
+                                        del _THETA_JOBS[key]
+                        threading.Thread(target=search,daemon=True).start()
                 state['theta_job']=job
-                def search():
-                    try:
-                        job['result']=find_knotted_thetas(graph,positions,params)
-                    except Exception as e:
-                        job['error']=str(e)
-                    finally:
-                        job['running']=False
-                threading.Thread(target=search,daemon=True).start()
-                return no_update,no_update,no_update,no_update,"Searching for knotted theta curves in the background...",False
+                return no_update,no_update,no_update,no_update,_theta_search_message(job),False
         else:
             state['theta_job']=None
             method={"find-k33-btn":"k33","find-k33knot-btn":"k33knot","find-k5knot-btn":"k5knot"}.get(ctx.triggered_id,"k5")
@@ -1520,4 +1548,4 @@ def _path_prefix():
 if __name__=="__main__":
     #os.environ['OGDF_INSTALL_DIR'] = '/usr/local'
     app=create_app(pdbid="1A8E", is_topoly=False)
-    app.run(debug=True, host='0.0.0.0', port=8014)
+    app.run(debug=False, host='0.0.0.0', port=8014)

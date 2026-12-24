@@ -35,6 +35,7 @@ MAX_KNOTTED_THETAS = 10000
 MAX_THETA_CANDIDATES = 20000
 MAX_THETA_CYCLES = 20000
 THETA_SEARCH_SECONDS = 7200
+CHECKPOINT_SECONDS = 60
 
 _KNOTPY_TABLE = None
 
@@ -91,22 +92,59 @@ def _build_theta_graph(entry, nodes, graph, validate=True):
     return theta
 
 
+def _serialize_theta(theta, idx):
+    d = {'nodes': [idx[n] for n in theta],
+         'edges': [[idx[u], idx[v]] for u, v in theta.edges()]}
+    for attr in ('theta_classification', 'theta_classification_error', 'knotted_yamada',
+                 'knotpy_classification', 'yamada_classification'):
+        val = theta.graph.get(attr)
+        if val is not None:
+            d[attr] = val
+    kc = theta.graph.get('knotted_constituent')
+    if kc:
+        d['knotted_constituent'] = {'node_indices': [idx[n] for n in kc['nodes']],
+                                    'knot': kc['knot']}
+    return d
+
+
+def _progress_db():
+    import graph_algorithms as ga
+    db = ga._theta_db()
+    db.execute("""CREATE TABLE IF NOT EXISTS theta_search_progress (
+        search_hash TEXT PRIMARY KEY,
+        state_json  TEXT NOT NULL
+    )""")
+    return db
+
+
+def _save_search_progress(search_hash, state):
+    """Checkpoint an unfinished knotted theta search so a restarted search can resume it."""
+    db = _progress_db()
+    db.execute("INSERT OR REPLACE INTO theta_search_progress (search_hash, state_json) VALUES (?, ?)",
+               (search_hash, json.dumps(state, separators=(',', ':'), allow_nan=False)))
+    db.commit()
+
+
+def _load_search_progress(search_hash):
+    try:
+        row = _progress_db().execute(
+            "SELECT state_json FROM theta_search_progress WHERE search_hash=?", (search_hash,)).fetchone()
+        return json.loads(row[0]) if row else None
+    except Exception as e:
+        log.warning("Could not read knotted theta search checkpoint %s: %s", search_hash[:16], e)
+        return None
+
+
+def _delete_search_progress(search_hash):
+    db = _progress_db()
+    db.execute("DELETE FROM theta_search_progress WHERE search_hash=?", (search_hash,))
+    db.commit()
+
+
 def _save_knotted_results(path, found, idx, warnings, examined):
     import json as _j
     import graph_algorithms as ga
-    def _ser(theta):
-        d = {'nodes': [idx[n] for n in theta],
-             'edges': [[idx[u], idx[v]] for u, v in theta.edges()]}
-        for attr in ('theta_classification', 'theta_classification_error', 'knotted_yamada',
-                     'knotpy_classification', 'yamada_classification'):
-            val = theta.graph.get(attr)
-            if val is not None:
-                d[attr] = val
-        kc = theta.graph.get('knotted_constituent')
-        if kc:
-            d['knotted_constituent'] = {'node_indices': [idx[n] for n in kc['nodes']],
-                                        'knot': kc['knot']}
-        return d
+    _ser = lambda theta: _serialize_theta(theta, idx)
     search_hash = _search_hash_from_path(path)
     if search_hash:
         db = ga._theta_db()
@@ -174,12 +212,10 @@ def _load_knotted_results(path, graph, nodes, limit=None):
         return None
 
 
-def load_knotted_thetas_from_cache(graph, limit=1000):
-    """Return cached knotted theta search results for `graph`, or None if not cached.
-
-    limit caps the number of NetworkX graphs built (same as find_knotted_thetas display_limit).
-    Pass limit=None to load all (expensive for large caches).
-    """
+def _knotted_search_setup(graph, result_limit=MAX_KNOTTED_THETAS, candidate_limit=MAX_THETA_CANDIDATES,
+                          cycle_limit=MAX_THETA_CYCLES):
+    """Return (ordered graph, ordered nodes, node index, results cache path) for a knotted theta search,
+    or None when node IDs do not have distinct string representations."""
     ordered = nx.Graph()
     ordered.add_nodes_from((n, dict(graph.nodes[n])) for n in sorted(graph, key=str))
     ordered.add_edges_from(sorted((tuple(sorted((u, v), key=str)) for u, v in graph.edges()),
@@ -190,8 +226,26 @@ def load_knotted_thetas_from_cache(graph, limit=1000):
     labels = [(type(n).__module__, type(n).__qualname__, repr(n)) for n in nodes_ord]
     idx = {n: i for i, n in enumerate(nodes_ord)}
     edges_key = [[idx[u], idx[v]] for u, v in ordered.edges()]
-    path = _knotted_results_cache_path(labels, edges_key,
-                                       MAX_KNOTTED_THETAS, MAX_THETA_CANDIDATES, MAX_THETA_CYCLES)
+    path = _knotted_results_cache_path(labels, edges_key, result_limit, candidate_limit, cycle_limit)
+    return ordered, nodes_ord, idx, path
+
+
+def knotted_thetas_search_key(graph):
+    """Identifier of the default knotted theta search of `graph` (same for every load of a structure)."""
+    setup = _knotted_search_setup(graph)
+    return _search_hash_from_path(setup[3]) if setup else None
+
+
+def load_knotted_thetas_from_cache(graph, limit=1000):
+    """Return cached knotted theta search results for `graph`, or None if not cached.
+
+    limit caps the number of NetworkX graphs built (same as find_knotted_thetas display_limit).
+    Pass limit=None to load all (expensive for large caches).
+    """
+    setup = _knotted_search_setup(graph)
+    if setup is None:
+        return None
+    _ordered, nodes_ord, _idx, path = setup
     result = _load_knotted_results(path, graph, nodes_ord, limit=limit)
     if result is not None and result.total > len(result):
         result.warnings.append(
@@ -202,7 +256,7 @@ def load_knotted_thetas_from_cache(graph, limit=1000):
 
 def find_knotted_thetas(graph, positions=None, params=None, *, result_limit=MAX_KNOTTED_THETAS,
                         candidate_limit=MAX_THETA_CANDIDATES, cycle_limit=MAX_THETA_CYCLES,
-                        time_limit=THETA_SEARCH_SECONDS, dual=False, display_limit=1000):
+                        time_limit=THETA_SEARCH_SECONDS, dual=False, display_limit=1000, progress=None):
     """Search cycle-plus-path theta subdivisions, prioritizing cached knotted cycles.
 
     A nontrivial Yamada label or a knotted constituent cycle is evidence of knotting.
@@ -212,23 +266,20 @@ def find_knotted_thetas(graph, positions=None, params=None, *, result_limit=MAX_
     display_limit caps how many results are reconstructed as NetworkX graphs when loading
     from cache (ignored during dual/precompute, which always loads all). The full count is
     available as result.total even when the list is shorter.
+
+    An unfinished search is checkpointed every CHECKPOINT_SECONDS; a later call with the same graph
+    and limits resumes it (keeping its elapsed time). `progress`, if a dict, is updated with
+    'examined', 'found', 'cycles' and 'resumed' while the search runs.
     """
     import graph_algorithms as ga
     if min(result_limit, candidate_limit, cycle_limit, time_limit) <= 0:
         raise ValueError("Theta search limits must be positive")
     deadline = time.monotonic() + time_limit
-    ordered = nx.Graph()
-    ordered.add_nodes_from((n, dict(graph.nodes[n])) for n in sorted(graph, key=str))
-    ordered.add_edges_from(sorted((tuple(sorted((u, v), key=str)) for u, v in graph.edges()),
-                                  key=lambda edge: tuple(map(str, edge))))
-    by_str = {str(n): n for n in ordered}
-    if len(by_str) != len(ordered):
+    _setup = _knotted_search_setup(graph, result_limit, candidate_limit, cycle_limit)
+    if _setup is None:
         raise ValueError("Theta search requires distinct string representations of node IDs")
-    _nodes_ord = list(ordered)
-    _labels = [(type(n).__module__, type(n).__qualname__, repr(n)) for n in _nodes_ord]
-    _idx = {n: i for i, n in enumerate(_nodes_ord)}
-    _edges_key = [[_idx[u], _idx[v]] for u, v in ordered.edges()]
-    _results_path = _knotted_results_cache_path(_labels, _edges_key, result_limit, candidate_limit, cycle_limit)
+    ordered, _nodes_ord, _idx, _results_path = _setup
+    by_str = {str(n): n for n in ordered}
     _load_limit = None if dual else display_limit
     _cached = _load_knotted_results(_results_path, graph, _nodes_ord, limit=_load_limit)
     if _cached is not None:
@@ -297,6 +348,75 @@ def find_knotted_thetas(graph, positions=None, params=None, *, result_limit=MAX_
 
     def cycle_key(cycle):
         return frozenset(frozenset((u, v)) for u, v in zip(cycle, cycle[1:] + cycle[:1]))
+
+    def edges_digest(edges):
+        """Compact, graph-load independent ID of an edge set (seen sets are checkpointed)."""
+        pairs = sorted(tuple(sorted(_idx[n] for n in e)) for e in edges)
+        return hashlib.sha1(json.dumps(pairs, separators=(',', ':')).encode()).hexdigest()[:24]
+
+    # Resume an interrupted search (server crash or restart) from its last checkpoint.
+    _search_hash = _search_hash_from_path(_results_path)
+    _started = time.monotonic()
+    _elapsed_before = 0.0
+    _done_cycles = set()      # digests of cycles fully processed before the checkpoint
+    _current_cycle = None     # digest of the cycle being processed (redone on resume)
+    _last_checkpoint = time.monotonic()
+    _checkpoint = _load_search_progress(_search_hash) if _search_hash else None
+    if _checkpoint is not None:
+        try:
+            found = [_build_theta_graph(e, _nodes_ord, graph, validate=False) for e in _checkpoint['found']]
+            seen_thetas = set(_checkpoint['seen_thetas'])
+            _done_cycles = set(_checkpoint['done_cycles'])
+            examined = int(_checkpoint['examined'])
+            unknown = int(_checkpoint['unknown'])
+            unproven = int(_checkpoint['unproven'])
+            uncertain_cycles = int(_checkpoint['uncertain_cycles'])
+            cycles_examined = len(_done_cycles)
+            _elapsed_before = float(_checkpoint['elapsed'])
+            deadline -= _elapsed_before
+            log.info("Resuming knotted theta search %s: %d candidates examined, %d found, %.0fs elapsed",
+                     _search_hash[:16], examined, len(found), _elapsed_before)
+            if dual:
+                for _theta in found:
+                    if 'knotpy_classification' not in _theta.graph:
+                        try:
+                            _theta.graph['knotpy_classification'] = cached_theta_classification(
+                                _theta, positions, method='knotpy')
+                        except Exception as _e:
+                            log.warning("knotpy dual post-process failed: %s", _e)
+                    _add_yamada_classification(_theta, positions)
+        except (KeyError, TypeError, IndexError, ValueError) as e:
+            log.warning("Invalid knotted theta search checkpoint %s ignored: %s", _search_hash[:16], e)
+            found, seen_thetas, _done_cycles = [], set(), set()
+            examined = unknown = unproven = uncertain_cycles = cycles_examined = 0
+            _elapsed_before = 0.0
+            deadline = time.monotonic() + time_limit
+            _checkpoint = None
+
+    def report_progress():
+        if progress is not None:
+            progress.update(examined=examined, found=len(found), cycles=cycles_examined,
+                            resumed=_checkpoint is not None)
+
+    def checkpoint(force=False):
+        nonlocal _last_checkpoint
+        report_progress()
+        now = time.monotonic()
+        if not _search_hash or (not force and now - _last_checkpoint < CHECKPOINT_SECONDS):
+            return
+        _last_checkpoint = now
+        try:
+            _save_search_progress(_search_hash, {
+                'found': [_serialize_theta(t, _idx) for t in found],
+                'seen_thetas': sorted(seen_thetas),
+                'done_cycles': sorted(_done_cycles - {_current_cycle}),
+                'examined': examined, 'unknown': unknown, 'unproven': unproven,
+                'uncertain_cycles': uncertain_cycles,
+                'elapsed': _elapsed_before + now - _started})
+        except Exception as e:
+            log.warning("Could not checkpoint knotted theta search: %s", e)
+
+    report_progress()
 
     def _cycle_coords(cycle):
         coords = []
@@ -368,9 +488,10 @@ def find_knotted_thetas(graph, positions=None, params=None, *, result_limit=MAX_
                     return
                 if len(path) == 2 and frozenset((u, v)) in cycle_edges:
                     continue
-                edges = cycle_edges | frozenset(frozenset(e) for e in zip(path, path[1:]))
+                edges = edges_digest(cycle_edges | frozenset(frozenset(e) for e in zip(path, path[1:])))
                 if edges in seen_thetas:
                     continue
+                checkpoint()
                 seen_thetas.add(edges)
                 theta = nx.Graph()
                 theta.add_nodes_from((n, dict(ordered.nodes[n])) for n in cycle + path)
@@ -458,11 +579,15 @@ def find_knotted_thetas(graph, positions=None, params=None, *, result_limit=MAX_
 
     for _c, knot in seeds:
         cycle = ga.canonical_cycle(_c, ordered.degree)
-        key = cycle_key(cycle)
+        key = edges_digest(cycle_key(cycle))
         if key in seen_cycles:
             continue
         seen_cycles.add(key)
+        if key in _done_cycles:
+            continue
         cycles_examined += 1
+        _current_cycle = key
+        _done_cycles.add(key)
         process_cycle(cycle, knot)
         if reason:
             break
@@ -474,11 +599,18 @@ def find_knotted_thetas(graph, positions=None, params=None, *, result_limit=MAX_
             if time.monotonic() >= deadline:
                 reason = "time limit reached"
                 break
-            if len(_c) < 3 or cycle_key(_c) in seen_cycles:
+            if len(_c) < 3:
+                continue
+            key = edges_digest(cycle_key(_c))
+            if key in seen_cycles:
+                continue
+            seen_cycles.add(key)
+            if key in _done_cycles:
                 continue
             cycle = ga.canonical_cycle(_c, ordered.degree)
-            seen_cycles.add(cycle_key(cycle))
             cycles_examined += 1
+            _current_cycle = key
+            _done_cycles.add(key)
             process_cycle(cycle, None)
             if reason:
                 break
@@ -499,11 +631,17 @@ def find_knotted_thetas(graph, positions=None, params=None, *, result_limit=MAX_
     if invalid_cache:
         warnings.append(f"{invalid_cache} invalid cached loop record(s) were ignored")
     _pool.shutdown(wait=False, cancel_futures=True)
-    if found or not reason:
-        try:
-            _save_knotted_results(_results_path, found, _idx, warnings, examined)
-        except Exception as e:
-            log.warning("Failed to save knotted theta results cache: %s", e)
+    _current_cycle = None
+    report_progress()
+    # Always cache the outcome, also when a limit was reached with nothing found: rerunning would hit
+    # the same limit after hours of work. The warnings say the search was incomplete.
+    try:
+        _save_knotted_results(_results_path, found, _idx, warnings, examined)
+        if _search_hash:
+            _delete_search_progress(_search_hash)
+    except Exception as e:
+        log.warning("Failed to save knotted theta results cache: %s", e)
+        checkpoint(force=True)
     return KnottedThetaResults(found, warnings, examined)
 
 

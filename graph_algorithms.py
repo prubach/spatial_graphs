@@ -997,13 +997,23 @@ def simplify_subgraph_topoly(selected_graph, node_pos_3d=None, method='kmt'):
     return simp_g
 log = logging.getLogger(__name__)
 HOMFLY_TIMEOUT = 1200
+try:
+    from topoly.topoly_homfly_full import homfly_coords as _homfly_coords
+except ImportError:
+    _homfly_coords = None
+    log.warning('topoly.topoly_homfly_full is missing from the installed topoly: HOMFLY falls back to '
+                'tp.homfly(), which is not thread-safe, so its calls are serialized (slow). '
+                'Install a topoly build that includes topoly_homfly_full.')
+# tp.homfly() shares global state in its C code; concurrent calls corrupt the heap and file descriptors.
+_HOMFLY_FALLBACK_LOCK = threading.Lock()
 def _isolated_homfly(chain, tries=None):
     # Fast path: GIL-free C/C++ pipeline (FindLinkHomflyCode + LMKNOT without holding the GIL),
     # enabling true CPU parallelism with ThreadPoolExecutor.
     _tries = tries or 500
     try:
-        from topoly.topoly_homfly_full import homfly_coords
-        emcode, poly = homfly_coords(chain, _tries)
+        if _homfly_coords is None:
+            raise ImportError
+        emcode, poly = _homfly_coords(chain, _tries)
         if poly is None:
             raise RuntimeError("homfly_coords returned None")
         # Empty emcode = unknot (no crossings)
@@ -1023,7 +1033,8 @@ def _isolated_homfly(chain, tries=None):
         pass
     # Fallback: full tp.homfly() path (holds GIL throughout; works with ProcessPoolExecutor)
     try:
-        res = tp.homfly(chain, closure=tp.Closure.CLOSED, run_parallel=False, chiral=True, hide_trivial=False)
+        with _HOMFLY_FALLBACK_LOCK:
+            res = tp.homfly(chain, closure=tp.Closure.CLOSED, run_parallel=False, chiral=True, hide_trivial=False)
         if isinstance(res, str):
             return {res: 1.0} if res else None
         return res or None
