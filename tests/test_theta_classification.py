@@ -189,7 +189,11 @@ class KnottedThetaSearchTest(unittest.TestCase):
             results = tc.find_knotted_thetas(graph)
         self.assertEqual(len(results), 4)
         self.assertEqual(results.warnings, [])
-        with patch.object(ga, '_isolated_homfly', return_value=None), \
+        # The search result is now always cached: use a fresh cache so the inconclusive case is recomputed.
+        fresh = tempfile.TemporaryDirectory()
+        self.addCleanup(fresh.cleanup)
+        with patch.object(ga, 'KNOT_CACHE_DIR', fresh.name), \
+             patch.object(ga, '_isolated_homfly', return_value=None), \
              patch.object(tc, 'cached_theta_classification', side_effect=RuntimeError('Yamada failed')):
             results = tc.find_knotted_thetas(graph)
         self.assertEqual(results, [])
@@ -206,7 +210,7 @@ class KnottedThetaSearchTest(unittest.TestCase):
              patch.object(tc, 'cached_theta_classification', side_effect=classify):
             results = tc.find_knotted_thetas(graph)
             self.assertEqual(len(results), 4)
-            self.assertEqual(calls, ['topoly', 'knotpy', 'yamada'] * 4)
+            self.assertEqual(calls, list(tc.METHODS) * 4)
             for theta in results:
                 self.assertEqual(theta.graph['knotted_yamada']['method'], 'yamada')
             calls.clear()
@@ -240,8 +244,8 @@ class KnottedThetaSearchTest(unittest.TestCase):
                  '188_CD2', '188_CZ', '188_OH', '339_FE', '63_OD1', '63_CA']
         loop = {'nodes': nodes, 'knot': '+3_1', 'prob': 1.0, 'unknot_prob': 0.0}
         knot_cache = ga._knot_cache_path(graph, positions, 500, params=params)
-        read = ga._read_json
-        with patch.object(ga, '_read_json', side_effect=lambda path:
+        read = ga._cache_read
+        with patch.object(ga, '_cache_read', side_effect=lambda path:
                           {'loops': [loop], 'loops_analyzed': []} if path == knot_cache else read(path)):
             results = tc.find_knotted_thetas(graph, positions, params, result_limit=2, time_limit=30)
         self.assertEqual(len(results), 2)
@@ -267,8 +271,8 @@ class KnottedThetaSearchTest(unittest.TestCase):
             'the known 1A8E cycle'), '+3_1')
         loop = {'nodes': cycle, 'knot': '+3_1', 'prob': 1.0, 'unknot_prob': 0.0}
         knot_cache = ga._knot_cache_path(model, positions, 500, params=params)
-        read = ga._read_json
-        with patch.object(ga, '_read_json', side_effect=lambda path:
+        read = ga._cache_read
+        with patch.object(ga, '_cache_read', side_effect=lambda path:
                           {'loops': [loop], 'loops_analyzed': []} if path == knot_cache else read(path)):
             results = tc.find_knotted_thetas(model, positions, params, result_limit=2, time_limit=30)
         self.assertTrue(results)
@@ -287,7 +291,11 @@ class ThetaSearchUITest(unittest.TestCase):
         self.addCleanup(patcher.stop)
 
     def call(self, app, output, values, changed):
-        key = output if output in app.callback_map else next(k for k in app.callback_map if output in k)
+        # Several callbacks may write the same output (allow_duplicate): pick the one triggered by `changed`.
+        trigger_id, trigger_prop = changed.rsplit('.', 1)
+        key = output if output in app.callback_map else next(
+            k for k, cb in app.callback_map.items() if output in k and any(
+                i['id'] == trigger_id and i['property'] == trigger_prop for i in cb['inputs']))
         callback = app.callback_map[key]
         outputs = callback['output']
 
@@ -345,7 +353,7 @@ class ThetaSearchUITest(unittest.TestCase):
             self.assertIn('T0_1', classification['theta-result']['children'])
             classification = self.call(app, 'theta-result.children', dict(values, **{'theta-method': 'yamada'}),
                                        'run-theta-btn.n_clicks')
-            self.assertIn('T0_1 [Yamada, yamada]', classification['theta-result']['children'])
+            self.assertIn('T0_1 [Yamada, Yamada (UIUC)]', classification['theta-result']['children'])
             self.assertEqual(self.call(app, 'theta-result.children', values,
                                        'subgraph-index.data')['theta-result']['children'], '')
             values['export-sub-btn'] = 1
@@ -531,16 +539,18 @@ class ThetaCacheTest(unittest.TestCase):
             tc.cached_theta_classification(graph)
             self.assertEqual(classify.call_count, 2)
         other = dict(result, method='knotpy', polynomial='1')
-        with patch.object(tc, '_classify_knotpy', return_value=other) as classify:
+        with patch.object(tc, '_classify_topoly', return_value=other) as classify:
             self.assertEqual(tc.cached_theta_classification(graph, method='knotpy'), other)
             classify.assert_called_once()
+            self.assertEqual(classify.call_args.kwargs, {'backend': 'knotpy'})
 
     def test_failed_classification_is_not_cached(self):
         graph = random_theta(1)
         with patch.object(tc, '_classify_topoly', side_effect=RuntimeError('failed')):
             with self.assertRaisesRegex(RuntimeError, 'failed'):
                 tc.cached_theta_classification(graph)
-        self.assertFalse(os.path.exists(self.cache) and os.listdir(self.cache))
+        # Classifications live in theta_cache.db now: the failure must leave no row behind.
+        self.assertEqual(ga._theta_db().execute("SELECT COUNT(*) FROM theta_cache").fetchone()[0], 0)
         with patch.object(tc, '_classify_topoly', return_value={
             'method': 'topoly', 'name': None, 'chirality': None, 'polynomial': None
         }) as classify:

@@ -13,7 +13,8 @@ import dash_cytoscape as cyto
 from dash import Dash, Input, Output, State, ctx, dcc, html, no_update
 from dash.exceptions import PreventUpdate
 
-from theta_classification import (cached_theta_classification, find_knotted_thetas,
+from theta_classification import (CLASSIFICATION_ATTRS, METHOD_LABELS, METHODS as THETA_METHODS,
+                                   cached_theta_classification, find_knotted_thetas,
                                    is_theta_graph, knotted_thetas_search_key, load_knotted_thetas_from_cache)
 from graph_algorithms import (
     HOMFLY_TIMEOUT,
@@ -29,7 +30,7 @@ from graph_algorithms import (
     _node_coords,
     _original_k5_cycle,
     _parse_nxyz_loop,
-    _read_json,
+    _cache_read,
     _sage_kuratowski_worker,
     _write_json,
     cached_subgraph_homfly,
@@ -313,8 +314,8 @@ def create_app(G=None, title="Graph Planarity Visualization", pdbid="", is_topol
         html.Button("Classify selected theta",id="run-theta-btn",n_clicks=0,style=BTN,
                     title="Classify the displayed theta curve by its Yamada polynomial"),
         dcc.RadioItems(id="theta-method",inline=True,value="topoly",options=[
-        {"label":"topoly","value":"topoly"},{"label":"knotpy","value":"knotpy"},
-        {"label":"Yamada (UIUC)","value":"yamada"}],labelStyle=OPT),
+        {"label":"topoly","value":"topoly"},{"label":"topoly/knotpy","value":"knotpy"},
+        {"label":"topoly/fast","value":"fast"},{"label":"Yamada (UIUC)","value":"yamada"}],labelStyle=OPT),
         ],style=ROW),
         html.Span(id="theta-result",style={"fontSize":"13px","fontWeight":"600","color":"#2e7d32"}),
         html.Span(id="homfly-result",style={"fontSize":"13px","fontWeight":"600","color":"#1565c0"}),
@@ -686,7 +687,7 @@ def create_app(G=None, title="Graph Planarity Visualization", pdbid="", is_topol
             job['result']=annotate_knotted_loops(graph,loops)
             if params.get('pdbid') and params.get('chain'):
                 try:
-                    cache=_read_json(_knot_cache_path(graph,node_pos_3d,500,params=params))
+                    cache=_cache_read(_knot_cache_path(graph,node_pos_3d,500,params=params))
                     if not isinstance(cache,dict) or not isinstance(cache.get('loops_analyzed'),list):
                         raise RuntimeError("Completed loop analysis is unavailable in the cache")
                     for entry in cache['loops_analyzed']:
@@ -782,43 +783,35 @@ def create_app(G=None, title="Graph Planarity Visualization", pdbid="", is_topol
         else:
             text=f"{name} {idx+1} of {n}"
         if method=="theta":
-            tc=subgraphs[idx].graph.get('theta_classification')
-            tc_err=subgraphs[idx].graph.get('theta_classification_error')
-            kpy=subgraphs[idx].graph.get('knotpy_classification')
-            kc=subgraphs[idx].graph.get('knotted_constituent')
+            g_attrs=subgraphs[idx].graph
+            tc=g_attrs.get('theta_classification')
+            tc_err=g_attrs.get('theta_classification_error')
+            kc=g_attrs.get('knotted_constituent')
             evidence=[]
             if tc is not None:
                 yname=tc.get('name')
                 chirality=tc.get('chirality') or ''
                 if yname and yname!='T0_1':
                     evidence.append(f"Yamada {chirality}{yname}")
-                    if kpy:
-                        kpy_name=kpy.get('name')
-                        kpy_chir=kpy.get('chirality') or ''
-                        if kpy_name and kpy_name!='T0_1':
-                            if kpy_name==yname and kpy_chir==chirality:
-                                evidence.append("knotpy agrees")
-                            else:
-                                evidence.append(f"knotpy: {kpy_chir}{kpy_name}")
-                        elif kpy.get('polynomial'):
-                            evidence.append("knotpy inconclusive")
                 elif yname is None:
                     raw=tc.get('raw')
-                    evidence.append(f"topoly: {raw}" if raw and raw not in ('TMC','TooManyCrossings','')
+                    evidence.append(f"topoly: {raw}" if raw and raw not in ('TMC','ErrTMC','TooManyCrossings','')
                                     else "unlisted Yamada")
-                    if kpy:
-                        kpy_name=kpy.get('name')
-                        if kpy_name and kpy_name!='T0_1':
-                            evidence.append(f"knotpy: {(kpy.get('chirality') or '')}{kpy_name}")
-                        elif kpy.get('polynomial'):
-                            evidence.append("knotpy poly computed")
-                yam=subgraphs[idx].graph.get('yamada_classification')
-                if yam:
-                    yam_label=(yam.get('chirality') or '')+(yam.get('name') or '')
-                    if yam_label and yam_label==chirality+(yname or ''):
-                        evidence.append("Yamada (UIUC) agrees")
+                else:
+                    evidence.append("topoly: T0_1")
+                topoly_label=chirality+(yname or '')
+                agree=[]
+                for m in THETA_METHODS[1:]:
+                    other=g_attrs.get(CLASSIFICATION_ATTRS[m])
+                    if other is None:
+                        continue
+                    text=structure_reports._classification_text(other,m)
+                    if topoly_label and text==topoly_label:
+                        agree.append(METHOD_LABELS[m])
                     else:
-                        evidence.append(f"Yamada (UIUC): {yam_label or 'inconclusive'}")
+                        evidence.append(f"{METHOD_LABELS[m]}: {text}")
+                if agree:
+                    evidence.append(f"{', '.join(agree)} agree{'s' if len(agree)==1 else ''}")
             elif tc_err:
                 evidence.append("Yamada classification error")
             if kc:
@@ -897,6 +890,7 @@ def create_app(G=None, title="Graph Planarity Visualization", pdbid="", is_topol
                 res=compute_obstructions(graph,state['pos'],method,theta_results=_from_cache)
             else:
                 key=knotted_thetas_search_key(graph)
+                worker=None
                 with _THETA_JOBS_LOCK:
                     job=_THETA_JOBS.get(key) if key else None
                     if job is None or not job['running']:
@@ -913,7 +907,10 @@ def create_app(G=None, title="Graph Planarity Visualization", pdbid="", is_topol
                                 with _THETA_JOBS_LOCK:
                                     if _THETA_JOBS.get(key) is job:
                                         del _THETA_JOBS[key]
-                        threading.Thread(target=search,daemon=True).start()
+                        worker=threading.Thread(target=search,daemon=True)
+                if worker is not None:
+                    # Started outside the lock: search() takes _THETA_JOBS_LOCK when it finishes.
+                    worker.start()
                 state['theta_job']=job
                 return no_update,no_update,no_update,no_update,_theta_search_message(job),False
         else:
@@ -1004,7 +1001,7 @@ def create_app(G=None, title="Graph Planarity Visualization", pdbid="", is_topol
                     if sub.graph.get('knotted_loops') is None or simplified:
                         loop_params=dict(params,within=family,subgraph_index=idx,simplified=simplified,
                                          simplify_method=method if simplified else None)
-                        saved=_read_json(_knot_cache_path(shown,positions,500,params=loop_params))
+                        saved=_cache_read(_knot_cache_path(shown,positions,500,params=loop_params))
                         if not isinstance(saved,dict) or not isinstance(saved.get('loops_analyzed'),list):
                             raise RuntimeError("Completed subgraph loop analysis is unavailable in the cache")
                         for entry in saved['loops_analyzed']:
@@ -1315,8 +1312,9 @@ def create_app(G=None, title="Graph Planarity Visualization", pdbid="", is_topol
         # same data as the knot cache file for this graph, when one exists
         try:
             cache_graph=displayed_subgraph(idx,simplified,"kmt") if mode=="multi" and only and state.get('multi_subgraphs') else shown
-            with open(_knot_cache_path(cache_graph,coords,500,params=params)) as f:
-                data['knot_cache']=json.load(f)
+            knot_cache=_cache_read(_knot_cache_path(cache_graph,coords,500,params=params))
+            if knot_cache is not None:
+                data['knot_cache']=knot_cache
         except (OSError,ValueError):
             pass
         pid=re.sub(r"[^A-Za-z0-9_.-]+","-","_".join(str(x) for x in (params.get('pdbid'),params.get('chain')) if x) or 'graph')
@@ -1529,7 +1527,7 @@ def create_app(G=None, title="Graph Planarity Visualization", pdbid="", is_topol
                         label+=f" (report update failed: {e})"
         except Exception as e:
             return f"Theta classification failed: {e}"
-        result=f"Theta classification: {label} [Yamada, {tmethod}]"
+        result=f"Theta classification: {label} [Yamada, {METHOD_LABELS.get(tmethod,tmethod)}]"
         if name == 'T0_1':
             result+="; a trivial label does not prove the curve is unknotted"
         elif res.get('raw') == 'TMC':

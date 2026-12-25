@@ -1191,8 +1191,11 @@ _theta_db_local = threading.local()
 def _theta_db():
     """Return a per-thread SQLite connection to theta_cache.db (opened lazily, WAL mode)."""
     import sqlite3, atexit
+    db_path = os.path.join(KNOT_CACHE_DIR, 'theta_cache.db')
+    if getattr(_theta_db_local, 'path', None) != db_path:
+        # KNOT_CACHE_DIR changed (tests, tools): never keep using another directory's DB.
+        _theta_db_local.conn = None
     if getattr(_theta_db_local, 'conn', None) is None:
-        db_path = os.path.join(KNOT_CACHE_DIR, 'theta_cache.db')
         os.makedirs(KNOT_CACHE_DIR, exist_ok=True)
         conn = sqlite3.connect(db_path, timeout=30, check_same_thread=False)
         conn.execute("PRAGMA journal_mode=WAL")
@@ -1212,6 +1215,7 @@ def _theta_db():
         conn.commit()
         atexit.register(conn.close)
         _theta_db_local.conn = conn
+        _theta_db_local.path = db_path
     return _theta_db_local.conn
 
 def _theta_db_read(key):
@@ -1275,10 +1279,11 @@ def _struct_db(pdbid):
     if conns is None:
         _struct_db_local.conns = {}
         conns = _struct_db_local.conns
-    if pdbid not in conns:
-        db_dir = os.path.join(KNOT_CACHE_DIR, pdbid)
+    db_dir = os.path.join(KNOT_CACHE_DIR, pdbid)
+    db_path = os.path.join(db_dir, f'{pdbid}.db')
+    # Keyed by path, not pdbid: a changed KNOT_CACHE_DIR (tests, tools) must not reuse another DB.
+    if db_path not in conns:
         os.makedirs(db_dir, exist_ok=True)
-        db_path = os.path.join(db_dir, f'{pdbid}.db')
         conn = sqlite3.connect(db_path, timeout=30, check_same_thread=False)
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
@@ -1314,8 +1319,8 @@ def _struct_db(pdbid):
         """)
         conn.commit()
         atexit.register(conn.close)
-        conns[pdbid] = conn
-    return conns[pdbid]
+        conns[db_path] = conn
+    return conns[db_path]
 
 def _parse_cache_path(path):
     """Parse a path produced by _knot_cache_path into structured metadata.

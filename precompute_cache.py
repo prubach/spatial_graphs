@@ -9,7 +9,15 @@ curves the within-subgraph search classifies the three constituent cycles by HOM
 same analysis the app runs in the background after a theta search.
 Results already in the cache are reused, so the script can be interrupted and restarted.
 
+Knotted theta curves are classified with all four Yamada methods (topoly, topoly's knotpy and fast
+backends, the UIUC Yamada library) to validate the classifications.
+
+At the end of a run (or with --summary-report alone) a general report over all structures is written to
+knot_cache/reports/_summary/summary.{pdf,json}: per structure and category the topology types found and
+the number of subgraphs of each, followed by tables of the sums per category.
+
 Usage: python precompute_cache.py [PDBID[CHAIN] ...] [--source simplified|topoly|both] [--methods k33 k5 k5contracted theta ...] [--no-subgraphs] [-j JOBS]
+       python precompute_cache.py --summary-report [--source ...]
 """
 import argparse
 import os
@@ -25,6 +33,7 @@ from graph_data import TopolyReduce, list_data_pdbids, load_graph_by_id, split_p
 from graph_visualization import get_node_positions_3d
 from theta_classification import find_knotted_thetas
 import structure_reports as reports
+import summary_report
 
 METHODS = ("k33", "k5", "k33knot", "k5knot", "k5contracted", "theta")
 SIMPLIFY_METHOD = "kmt"
@@ -217,6 +226,21 @@ def run(ids, methods, subgraphs, jobs, source="simplified", theta_subgraphs=Fals
         raise RuntimeError('Precomputation failed:\n' + '\n'.join(failures))
 
 
+def write_summary_report(sources):
+    """General report over every available structure of `sources`, from their report metadata."""
+    entries = []
+    for source in sources:
+        for pdbid in (simplified_ids() if source == "simplified" else topoly_ids()):
+            try:
+                graph, positions, params = _context(pdbid, source)
+                meta = reports.report_summary(graph, positions, params)
+                entries.append((pdbid, source, meta, None if meta else 'no report yet'))
+            except Exception as e:
+                entries.append((pdbid, source, None, f'unavailable: {e}'))
+    json_path, pdf_path = summary_report.write_summary(entries)
+    _log(f"Summary report written: {pdf_path} (data: {json_path})")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("ids", nargs="*", help="structures, e.g. 4B56B (default: all available chains)")
@@ -230,6 +254,8 @@ def main():
                          "(skipped by default; can produce many thousands of tasks)")
     ap.add_argument("--refresh-reports", action="store_true",
                     help="regenerate summary PDFs for existing reports without recomputing analyses")
+    ap.add_argument("--summary-report", action="store_true",
+                    help="only write the general report over all structures (from existing reports) and exit")
     ap.add_argument("--migrate-theta-cache", action="store_true",
                     help="import existing theta_classification_*.json files into theta_cache.db and exit")
     ap.add_argument("-j", "--jobs", type=int, default=os.cpu_count() or 1,
@@ -243,6 +269,9 @@ def main():
     if args.jobs < 1:
         ap.error("--jobs must be positive")
     sources = ("simplified", "topoly") if args.source == "both" else (args.source,)
+    if args.summary_report:
+        write_summary_report(sources)
+        return
     available = {source: (simplified_ids() if source == "simplified" else topoly_ids()) for source in sources}
     ids = [i.upper() if len(i) <= 4 else i[:4].upper() + i[4:] for i in args.ids]
     unknown = [i for i in ids if not any(
@@ -273,6 +302,10 @@ def main():
                     theta_subgraphs=args.theta_subgraphs)
             except Exception as e:
                 failures.append(f"{source}: {e}")
+    try:
+        write_summary_report(sources)
+    except Exception as e:
+        failures.append(f"summary report: {e}")
     if failures:
         sys.exit('\n'.join(failures))
     _log("done")

@@ -1,6 +1,7 @@
 import math
 import json
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -49,6 +50,15 @@ def split_k5_with_trefoil():
                                        (2 + math.cos(3 * t)) * math.sin(2 * t),
                                        math.sin(3 * t)]
     return graph, cycle
+
+
+def by_cycle(contracted, original):
+    """A _isolated_homfly mock for strict (contracted K_5) loop searches. Contracted cycles are computed in
+    the search's worker threads and their original cycles in the main thread, interleaved, so the result is
+    chosen by thread instead of by call order."""
+    def homfly(*args):
+        return original if threading.current_thread() is threading.main_thread() else contracted
+    return homfly
 
 
 class ContractedK5Tests(unittest.TestCase):
@@ -104,9 +114,8 @@ class ContractedK5Tests(unittest.TestCase):
         graph = split_k5()
         expanded = ga.expand_k5_embedding(ga.find_contracted_k5_minors(graph, max_results=1)[0])
         with tempfile.TemporaryDirectory() as cache, patch.object(ga, 'KNOT_CACHE_DIR', cache):
-            results = iter([item for _ in range(37) for item in
-                            ({'+3_1': 0.9, '0_1': 0.1}, {'-3_1': 0.8, '0_1': 0.2})])
-            with patch.object(ga, '_isolated_homfly', side_effect=lambda *args: next(results)):
+            with patch.object(ga, '_isolated_homfly',
+                              side_effect=by_cycle({'+3_1': 0.9, '0_1': 0.1}, {'-3_1': 0.8, '0_1': 0.2})):
                 loops = ga.find_knotted_loops(expanded, workers=1)
             self.assertEqual(len(loops), 37)
             self.assertEqual(expanded.graph['contraction_disagreements'], 37)
@@ -124,20 +133,18 @@ class ContractedK5Tests(unittest.TestCase):
     def test_disappearing_knots_and_inconclusive_source(self):
         expanded = ga.expand_k5_embedding(ga.find_contracted_k5_minors(split_k5(), max_results=1)[0])
         with tempfile.TemporaryDirectory() as cache, patch.object(ga, 'KNOT_CACHE_DIR', cache):
-            results = iter([item for _ in range(37) for item in ({'0_1': 1.0}, {'-3_1': 1.0})])
-            with patch.object(ga, '_isolated_homfly', side_effect=lambda *args: next(results)):
+            with patch.object(ga, '_isolated_homfly', side_effect=by_cycle({'0_1': 1.0}, {'-3_1': 1.0})):
                 loops = ga.find_knotted_loops(expanded, workers=1)
             self.assertEqual(len(loops), 37)
             self.assertTrue(all(lp['knot'] == '-3_1' and lp['contracted_knot'] == '0_1' for lp in loops))
             self.assertEqual(expanded.graph['contraction_disagreements'], 37)
             self.assertEqual(expanded.graph['contraction_disagreement_pairs'], [('-3_1', '0_1')])
         with tempfile.TemporaryDirectory() as cache, patch.object(ga, 'KNOT_CACHE_DIR', cache):
-            results = iter([item for _ in range(37) for item in ({'+3_1': 1.0}, {'0_1': 1.0})])
-            with patch.object(ga, '_isolated_homfly', side_effect=lambda *args: next(results)):
+            with patch.object(ga, '_isolated_homfly', side_effect=by_cycle({'+3_1': 1.0}, {'0_1': 1.0})):
                 self.assertEqual(ga.find_knotted_loops(expanded, workers=1), [])
             self.assertEqual(expanded.graph['contraction_disagreement_pairs'], [('0_1', '+3_1')])
         with tempfile.TemporaryDirectory() as cache, patch.object(ga, 'KNOT_CACHE_DIR', cache), \
-             patch.object(ga, '_isolated_homfly', side_effect=[{'0_1': 1.0}, {'TMC': 1.0}]):
+             patch.object(ga, '_isolated_homfly', side_effect=by_cycle({'0_1': 1.0}, {'TMC': 1.0})):
             with self.assertRaisesRegex(RuntimeError, 'corresponding original'):
                 ga.find_knotted_loops(expanded, workers=1)
 
@@ -179,7 +186,10 @@ class ContractedK5Tests(unittest.TestCase):
         client = app.server.test_client()
 
         def call(output, values, changed):
-            key = next(k for k in app.callback_map if output in k)
+            # Several callbacks may write the same output (allow_duplicate): pick the one triggered by `changed`.
+            trigger_id, trigger_prop = changed.rsplit('.', 1)
+            key = next(k for k, cb in app.callback_map.items() if output in k and any(
+                i['id'] == trigger_id and i['property'] == trigger_prop for i in cb['inputs']))
             callback = app.callback_map[key]
             def spec(item):
                 return {'id': item.component_id, 'property': item.component_property}
@@ -284,7 +294,10 @@ class ContractedK5Tests(unittest.TestCase):
             client = app.server.test_client()
 
             def call(output, values, changed):
-                key = next(k for k in app.callback_map if output in k)
+                # Several callbacks may write the same output (allow_duplicate): pick the one triggered by `changed`.
+                trigger_id, trigger_prop = changed.rsplit('.', 1)
+                key = next(k for k, cb in app.callback_map.items() if output in k and any(
+                    i['id'] == trigger_id and i['property'] == trigger_prop for i in cb['inputs']))
                 callback = app.callback_map[key]
                 outputs = callback['output']
                 def spec(item):
@@ -336,7 +349,10 @@ class ContractedK5Tests(unittest.TestCase):
         client = app.server.test_client()
 
         def call(output, values, changed):
-            key = next(k for k in app.callback_map if output in k)
+            # Several callbacks may write the same output (allow_duplicate): pick the one triggered by `changed`.
+            trigger_id, trigger_prop = changed.rsplit('.', 1)
+            key = next(k for k, cb in app.callback_map.items() if output in k and any(
+                i['id'] == trigger_id and i['property'] == trigger_prop for i in cb['inputs']))
             callback = app.callback_map[key]
             outputs = callback['output']
             def spec(item):

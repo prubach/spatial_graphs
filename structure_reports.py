@@ -16,6 +16,8 @@ log = logging.getLogger(__name__)
 
 import graph_algorithms as ga
 from graph_data import TopolyReduce
+import theta_classification as _tc
+from theta_classification import CLASSIFICATION_ATTRS, METHOD_LABELS, METHODS as THETA_METHODS, THETA_RESULT_ATTRS
 
 
 VERSION = 1
@@ -31,7 +33,11 @@ SECTIONS = {
     'k5': ('K_5 minor models (legacy)', 'Up to 20 models from the legacy edge-deletion search.'),
     'k5knot': ('K_5 models containing knotted loops', 'Models enumerated from knotted original loops; the contracted minor is not classified.'),
     'k5contracted': ('Contracted K_5 minors', 'Up to 20 endpoint-replacement drawings; knot preservation is not guaranteed.'),
-    'theta': ('Knotted theta curves', 'Cycle-plus-path search: up to 100 results, 1,000 candidates, 1,000 cycles or 60 seconds between operations. Trivial or unlisted Yamada labels do not prove a curve is unknotted.'),
+    'theta': ('Knotted theta curves', f'Cycle-plus-path search: up to {_tc.MAX_KNOTTED_THETAS:,} results, '
+              f'{_tc.MAX_THETA_CANDIDATES:,} candidates, {_tc.MAX_THETA_CYCLES:,} cycles or '
+              f'{_tc.THETA_SEARCH_SECONDS // 3600} hours. Each curve is classified by the Yamada polynomial with '
+              'topoly, topoly\'s knotpy and fast backends, and the UIUC Yamada library. Trivial or unlisted '
+              'Yamada labels do not prove a curve is unknotted.'),
 }
 
 
@@ -81,8 +87,7 @@ def graph_data(graph, include_coords=True):
         edges.append(item)
     result = {'nodes': nodes, 'edges': edges}
     for key in ('kind', 'sources', 'contraction', 'contraction_disagreements', 'contraction_disagreement_pairs',
-                'theta_classification', 'theta_classification_error', 'knotted_yamada', 'knotpy_classification',
-                'yamada_classification'):
+                *THETA_RESULT_ATTRS):
         if key in graph.graph:
             result[key] = graph.graph[key]
     if 'knotted_constituent' in graph.graph:
@@ -223,40 +228,41 @@ def _pdf_status_style(status):
     return '#475569', '#edf1f5'
 
 
+def _classification_text(c, method):
+    """Label of one method's theta classification as shown in reports ('—' if not run)."""
+    if c is None:
+        return '—'
+    if c.get('error'):
+        err = str(c['error'])
+        return f'error: {err[:60]}{"…" if len(err) > 60 else ""}'
+    if c.get('name'):
+        return f"{c.get('chirality') or ''}{c['name']}"
+    raw = c.get('raw') or ''
+    if raw in ('TMC', 'ErrTMC', 'TooManyCrossings'):
+        return 'too many crossings'
+    if method == 'yamada' or not raw:
+        return 'unlisted'
+    return f'unlisted: {raw}'
+
+
 def _theta_type_texts(g):
-    """(topoly, knotpy, Yamada, constituent) labels of one theta result, as shown in the PDF table."""
-    if 'theta_classification_error' in g:
-        err = str(g['theta_classification_error'])
-        tc_text = f'error: {err[:80]}{"…" if len(err) > 80 else ""}'
-    elif 'theta_classification' not in g:
-        tc_text = 'not classified'
-    else:
-        tc = g['theta_classification']
-        tc_name = tc.get('name')
-        if tc_name:
-            tc_text = f"{tc.get('chirality') or ''}{tc_name}"
+    """(topoly, topoly/knotpy, topoly/fast, Yamada (UIUC), constituent) labels of one theta result."""
+    texts = []
+    for method in THETA_METHODS:
+        if method == 'topoly' and 'theta_classification_error' in g:
+            texts.append(_classification_text({'error': g['theta_classification_error']}, method))
+        elif method == 'topoly' and 'theta_classification' not in g:
+            texts.append('not classified')
         else:
-            raw = tc.get('raw') or ''
-            tc_text = f'unlisted: {raw}' if raw else 'unlisted'
-    kpy = g.get('knotpy_classification')
-    if kpy is None:
-        kpy_text = '—'
-    elif kpy.get('name'):
-        kpy_text = f"{kpy.get('chirality') or ''}{kpy['name']}"
-    elif kpy.get('polynomial'):
-        poly = kpy['polynomial']
-        kpy_text = poly if len(poly) <= 100 else poly[:97] + '…'
-    else:
-        kpy_text = '—'
-    yam = g.get('yamada_classification')
-    if yam is None:
-        yam_text = '—'
-    elif yam.get('name'):
-        yam_text = f"{yam.get('chirality') or ''}{yam['name']}"
-    else:
-        yam_text = 'too many crossings' if yam.get('raw') == 'TMC' else 'unlisted'
+            texts.append(_classification_text(g.get(CLASSIFICATION_ATTRS[method]), method))
     kc = g.get('knotted_constituent')
-    return tc_text, kpy_text, yam_text, (kc['knot'] if kc else '—')
+    return (*texts, kc['knot'] if kc else '—')
+
+
+def _methods_agree(texts):
+    """True if every method that ran gave the same name (and none failed)."""
+    ran = [t for t in texts[:len(THETA_METHODS)] if t not in ('—', 'not classified')]
+    return len(ran) == len(THETA_METHODS) and len(set(ran)) == 1 and not ran[0].startswith(('error', 'unlisted'))
 
 
 def _section_summary(key, section):
@@ -271,6 +277,7 @@ def _summarize_results(key, results):
     """Single pass over `results` (any iterable, so huge sections can be streamed)."""
     count = 0
     knot_types, theta_types = Counter(), Counter()
+    theta_agree = 0
     views = {view: {'statuses': Counter(), 'errors': Counter(), 'analyzed': 0, 'loops': 0, 'without': 0,
                     'types': Counter()} for view in ('original', 'simplified')}
     for entry in results:
@@ -279,7 +286,9 @@ def _summarize_results(key, results):
             knot_types[entry['knot']] += 1
             continue
         if key == 'theta':
-            theta_types[_theta_type_texts(entry['graph'])] += 1
+            texts = _theta_type_texts(entry['graph'])
+            theta_types[texts] += 1
+            theta_agree += _methods_agree(texts)
         for view, acc in views.items():
             a = entry.get('analysis', {}).get(view, {})
             acc['statuses'][a.get('status', 'not_precomputed')] += 1
@@ -297,6 +306,8 @@ def _summarize_results(key, results):
         return summary
     if key == 'theta':
         summary['theta_types'] = [[*texts, n] for texts, n in theta_types.items()]
+        summary['theta_methods'] = list(THETA_METHODS)
+        summary['theta_methods_agree'] = theta_agree
     summary['views'] = {view: {'statuses': dict(acc['statuses']), 'errors': dict(acc['errors']),
                                'knot_analysis': {'analyzed': acc['analyzed'], 'loops': acc['loops'],
                                                  'without': acc['without'], 'types': dict(acc['types'])}}
@@ -448,18 +459,20 @@ def _pdf_bytes(report):
             cell_style = ParagraphStyle('ThetaCell', parent=body_style, fontSize=8, leading=10,
                                         spaceAfter=0)
             hdr_style = ParagraphStyle('ThetaHdr', parent=cell_style, fontName='Helvetica-Bold')
-            COL_W = [36, 125, 169, 125, 85]
-            type_counts = {tuple(row[:4]): row[4] for row in summary.get('theta_types', [])}
+            methods = summary.get('theta_methods')
+            if methods is None:  # summary written before the topoly knotpy/fast backends were added
+                methods = ['topoly', 'knotpy', 'yamada']
+            headers = ['Count', *(METHOD_LABELS.get(m, m) for m in methods), 'Constituent']
+            COL_W = [36] + [(document.width - 36 - 70) / len(methods)] * len(methods) + [70]
+            type_counts = {tuple(row[:-1]): row[-1] for row in summary.get('theta_types', [])}
+            if 'theta_methods_agree' in summary and summary['results']:
+                body.append(paragraph('All four Yamada methods agree:',
+                                      f"{summary['theta_methods_agree']} of {summary['results']} curves"))
             if type_counts:
-                tbl_rows = [[Paragraph(h, hdr_style)
-                             for h in ('Count', 'Topoly', 'knotpy', 'Yamada (UIUC)', 'Constituent')]]
-                for (tc_text, kpy_text, yam_text, kc_text), count in sorted(
-                        type_counts.items(), key=lambda x: (-x[1], x[0])):
-                    tbl_rows.append([Paragraph(str(count), cell_style),
-                                     Paragraph(escape(tc_text), cell_style),
-                                     Paragraph(escape(kpy_text), cell_style),
-                                     Paragraph(escape(yam_text), cell_style),
-                                     Paragraph(escape(kc_text), cell_style)])
+                tbl_rows = [[Paragraph(h, hdr_style) for h in headers]]
+                for texts, count in sorted(type_counts.items(), key=lambda x: (-x[1], x[0])):
+                    tbl_rows.append([Paragraph(str(count), cell_style)] +
+                                    [Paragraph(escape(t), cell_style) for t in texts])
                 tbl = Table(tbl_rows, colWidths=COL_W, hAlign='LEFT', repeatRows=1)
                 tbl.setStyle(TableStyle([
                     ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#dde6f0')),
@@ -534,8 +547,7 @@ def _write_report(location, report, generate_pdf=True):
 
 
 # Report entry of each theta classification method; topoly is the primary one.
-_CLASSIFICATION_KEYS = {'topoly': 'theta_classification', 'knotpy': 'knotpy_classification',
-                        'yamada': 'yamada_classification'}
+_CLASSIFICATION_KEYS = CLASSIFICATION_ATTRS
 
 
 def _migrate_section(key, section):
@@ -821,7 +833,7 @@ def publish_found(graph, positions, params, key, subgraphs, generate_pdf=True):
             if prior:
                 matched.add(result_key)
                 entry['analysis'] = prior.get('analysis', entry['analysis'])
-                for name in ('knotpy_classification', 'yamada_classification'):
+                for name in ('knotpy_classification', 'fast_classification', 'yamada_classification'):
                     if name in prior['graph']:
                         entry['graph'].setdefault(name, prior['graph'][name])
                 if 'theta_classification' not in entry['graph'] and 'theta_classification' in prior['graph']:
