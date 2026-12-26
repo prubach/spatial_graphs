@@ -217,6 +217,12 @@ def summary_pdf(summary):
     return buffer.getvalue()
 
 
+def summary_pdf_path():
+    """Path of the latest summary PDF, or None if it has not been written yet."""
+    path = os.path.join(summary_dir(), 'summary.pdf')
+    return path if os.path.exists(path) else None
+
+
 def write_summary(entries):
     """Write summary.json and summary.pdf; returns their paths."""
     summary = build_summary(entries)

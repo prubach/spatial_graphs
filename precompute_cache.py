@@ -18,6 +18,11 @@ the number of subgraphs of each, followed by tables of the sums per category.
 
 Usage: python precompute_cache.py [PDBID[CHAIN] ...] [--source simplified|topoly|both] [--methods k33 k5 k5contracted theta ...] [--no-subgraphs] [-j JOBS]
        python precompute_cache.py --summary-report [--source ...]
+       python precompute_cache.py --refresh-reports [PDBID[CHAIN] ...] [--source ...]
+
+--refresh-reports recomputes nothing: it publishes the knotted theta results found in theta_cache.db into
+the reports (e.g. after copying theta_cache.db from the computer that ran the theta precomputation), then
+rebuilds every report PDF and the summary report.
 """
 import argparse
 import os
@@ -31,7 +36,7 @@ from graph_algorithms import (
 )
 from graph_data import TopolyReduce, list_data_pdbids, load_graph_by_id, split_pdbid_chain
 from graph_visualization import get_node_positions_3d
-from theta_classification import find_knotted_thetas
+from theta_classification import find_knotted_thetas, load_knotted_thetas_from_cache
 import structure_reports as reports
 import summary_report
 
@@ -226,6 +231,17 @@ def run(ids, methods, subgraphs, jobs, source="simplified", theta_subgraphs=Fals
         raise RuntimeError('Precomputation failed:\n' + '\n'.join(failures))
 
 
+def import_cached_thetas(pdbid, source):
+    """Publish the knotted theta results already in theta_cache.db (e.g. computed on another computer and copied
+    here) into the structure's report, without searching. Returns the number of results, or None if not cached."""
+    graph, positions, params = _context(pdbid, source)
+    found = load_knotted_thetas_from_cache(graph, limit=None)
+    if found is None:
+        return None
+    reports.publish_found(graph, positions, params, 'theta', found, generate_pdf=False)
+    return len(found)
+
+
 def write_summary_report(sources):
     """General report over every available structure of `sources`, from their report metadata."""
     entries = []
@@ -253,7 +269,9 @@ def main():
                     help="also run original+simplified loop analysis within each knotted theta curve "
                          "(skipped by default; can produce many thousands of tasks)")
     ap.add_argument("--refresh-reports", action="store_true",
-                    help="regenerate summary PDFs for existing reports without recomputing analyses")
+                    help="regenerate the report PDFs and the summary report without recomputing analyses; with "
+                         "theta among --methods (the default) the knotted theta results found in theta_cache.db "
+                         "(e.g. copied from another computer) are first published into the reports")
     ap.add_argument("--summary-report", action="store_true",
                     help="only write the general report over all structures (from existing reports) and exit")
     ap.add_argument("--migrate-theta-cache", action="store_true",
@@ -289,9 +307,13 @@ def main():
         if args.refresh_reports:
             for pdbid in selected:
                 try:
+                    if 'theta' in args.methods:
+                        count = import_cached_thetas(pdbid, source)
+                        _log(f"{pdbid} {source}: " + ("no cached knotted theta search" if count is None else
+                                                      f"{count} cached knotted theta curves published"))
                     graph, positions, params = _context(pdbid, source)
                     if reports.refresh_pdf(graph, positions, params):
-                        _log(f"{pdbid} {source}: summary PDF refreshed")
+                        _log(f"{pdbid} {source}: report PDF refreshed")
                     else:
                         _log(f"{pdbid} {source}: no existing report to refresh")
                 except Exception as e:

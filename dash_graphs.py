@@ -9,6 +9,8 @@ import networkx as nx
 import numpy as np
 import plotly.graph_objects as go
 import structure_reports
+import summary_report
+from datetime import datetime
 import dash_cytoscape as cyto
 from dash import Dash, Input, Output, State, ctx, dcc, html, no_update
 from dash.exceptions import PreventUpdate
@@ -230,7 +232,10 @@ def create_app(G=None, title="Graph Planarity Visualization", pdbid="", is_topol
         html.Div([
         html.Button("Report JSON",id="report-json-btn",n_clicks=0,disabled=True,style=BTN),
         html.Button("Report PDF",id="report-pdf-btn",n_clicks=0,disabled=True,style=BTN),
+        html.Button("Summary PDF",id="summary-pdf-btn",n_clicks=0,style=BTN,
+                    title="Topology types and subgraph counts of all structures (written by precompute_cache.py)"),
         dcc.Download(id="report-download"),
+        dcc.Download(id="summary-download"),
         ],style=ROW),
         html.Span(id="report-status",style={"fontSize":"12px","color":"#37474f"}),
         html.Span(id="report-error",style={"fontSize":"12px","color":"crimson"}),
@@ -439,6 +444,20 @@ def create_app(G=None, title="Graph Planarity Visualization", pdbid="", is_topol
             return dcc.send_file(path,filename=filename),""
         except (OSError,ValueError,KeyError,TypeError) as e:
             return no_update,f"Report download failed: {e}"
+
+    @app.callback(Output("summary-download","data"),Output("report-error","children",allow_duplicate=True),
+                  Input("summary-pdf-btn","n_clicks"),prevent_initial_call=True)
+    def download_summary(_clicks):
+        # Served as written by precompute_cache.py: building it loads every structure, too slow for a click.
+        path=summary_report.summary_pdf_path()
+        if path is None:
+            return no_update,("No summary report yet; run ./precompute.sh --summary-report "
+                              "(or --refresh-reports) to write it.")
+        try:
+            written=datetime.fromtimestamp(os.path.getmtime(path)).strftime('%Y%m%d')
+            return dcc.send_file(path,filename=f"spatial_graphs_summary_{written}.pdf"),""
+        except OSError as e:
+            return no_update,f"Summary download failed: {e}"
 
     @app.callback(Output("topoly-reduce-container","style"),Input("source-type","value"))
     def toggle_topoly_reduce(source_type):
