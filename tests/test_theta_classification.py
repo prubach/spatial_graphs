@@ -275,6 +275,28 @@ class KnottedThetaSearchTest(unittest.TestCase):
             results = tc.find_knotted_thetas(graph, time_limit=1)
         self.assertTrue(any('time limit' in warning for warning in results.warnings))
 
+    def test_time_limited_search_can_be_discarded_and_rerun(self):
+        graph = self.graph()
+        clock = [0]
+        def classify(*args, **kwargs):
+            clock[0] += 2
+            return self.classification('T3_1')
+        with patch.object(tc.time, 'monotonic', side_effect=lambda: clock[0]), \
+             patch.object(ga, '_isolated_homfly', return_value={'0_1': 1.0}), \
+             patch.object(tc, 'cached_theta_classification', side_effect=classify) as search:
+            stopped = tc.find_knotted_thetas(graph, time_limit=1)
+            self.assertTrue(any(w.startswith(tc.TIME_LIMIT_WARNING) for w in stopped.warnings))
+            calls = search.call_count
+            self.assertEqual(len(tc.find_knotted_thetas(graph, time_limit=100)), len(stopped))
+            self.assertEqual(search.call_count, calls)  # reused although the limit was raised
+            self.assertEqual(tc.discard_time_limited_search(graph), (stopped.examined, len(stopped)))
+            self.assertIsNone(tc.load_knotted_thetas_from_cache(graph))
+            complete = tc.find_knotted_thetas(graph, time_limit=100)
+        self.assertEqual(len(complete), 4)
+        self.assertFalse(any(w.startswith(tc.TIME_LIMIT_WARNING) for w in complete.warnings))
+        self.assertIsNone(tc.discard_time_limited_search(graph))
+        self.assertEqual(len(tc.load_knotted_thetas_from_cache(graph)), 4)
+
     def test_1a8e_known_knotted_loop_is_extended_without_contraction(self):
         graph, positions, params = precompute_cache._context('1A8E', 'simplified')
         nodes = ['95_CA', '118_CA', '137_CA', '137_SG', '331_SG', '331_CA', '249_CA',

@@ -20,6 +20,7 @@ Usage: python precompute_cache.py [PDBID[CHAIN] ...] [--source simplified|topoly
        python precompute_cache.py --summary-report [--source ...]
        python precompute_cache.py --refresh-reports [PDBID[CHAIN] ...] [--source ...]
        python precompute_cache.py --reclassify-theta knotpy fast [--suspect-only] [PDBID[CHAIN] ...] [--source ...]
+       python precompute_cache.py --rerun-theta [PDBID[CHAIN] ...] --methods theta [--source ...]
 
 --refresh-reports recomputes nothing: it publishes the knotted theta results found in theta_cache.db into
 the reports (e.g. after copying theta_cache.db from the computer that ran the theta precomputation), then
@@ -30,6 +31,12 @@ cached knotted theta curve without repeating the search, then republishes the re
 Use it after installing a fixed topoly: knotpy and fast results of 0 / h0_1 cached with topoly 1.3.1 came
 from non-planar diagrams.  With --suspect-only only failed, Unknown, 0 or h-prefixed results are
 recomputed (much faster); suspect classification cache entries are dropped in both cases.
+
+--rerun-theta deletes the cached knotted theta searches of the selected structures that stopped at the time
+limit, then runs the precomputation, so they are searched again from the beginning with the current
+THETA_SEARCH_SECONDS (e.g. after raising it). Otherwise such a search is reused as it is: its cache key does
+not include the time limit. Searches that finished, or stopped at another limit, are kept; results of the
+old search that the new one does not find stay in the report. Use --methods theta to run only that search.
 """
 import argparse
 import os
@@ -280,6 +287,23 @@ def reclassify_thetas(selected, source, methods, suspect_only, ex):
     return failures
 
 
+def rerun_theta(pdbid, source, failures):
+    """Delete the structure's cached knotted theta search if it stopped at the time limit; return False if the
+    structure cannot be loaded (the failure is recorded)."""
+    try:
+        graph, _positions, _params = _context(pdbid, source)
+        deleted = tc.discard_time_limited_search(graph)
+    except Exception as e:
+        failures.append(f"{pdbid} {source} theta rerun: {e}")
+        return False
+    if deleted is None:
+        _log(f"{pdbid} {source}: cached theta search did not stop at the time limit (or none); kept")
+    else:
+        _log(f"{pdbid} {source}: deleted theta search that stopped at the time limit ({deleted[0]} candidates "
+             f"examined, {deleted[1]} results); searching again for up to {tc.THETA_SEARCH_SECONDS}s")
+    return True
+
+
 def write_summary_report(sources):
     """General report over every available structure of `sources`, from their report metadata."""
     entries = []
@@ -315,6 +339,9 @@ def main():
                          "theta curves, then refresh the reports and the summary")
     ap.add_argument("--suspect-only", action="store_true",
                     help="with --reclassify-theta: only recompute failed, Unknown, 0 or h-prefixed results")
+    ap.add_argument("--rerun-theta", action="store_true",
+                    help="search again, from the beginning, the selected structures whose cached knotted theta "
+                         "search stopped at the time limit (e.g. after raising THETA_SEARCH_SECONDS)")
     ap.add_argument("--summary-report", action="store_true",
                     help="only write the general report over all structures (from existing reports) and exit")
     ap.add_argument("--migrate-theta-cache", action="store_true",
@@ -331,6 +358,11 @@ def main():
         ap.error("--jobs must be positive")
     if args.suspect_only and not args.reclassify_theta:
         ap.error("--suspect-only requires --reclassify-theta")
+    if args.rerun_theta and (args.reclassify_theta or args.refresh_reports or args.summary_report):
+        ap.error("--rerun-theta runs a search; it cannot be combined with --reclassify-theta, --refresh-reports "
+                 "or --summary-report")
+    if args.rerun_theta and 'theta' not in args.methods:
+        ap.error("--rerun-theta requires theta among --methods")
     if args.reclassify_theta and args.refresh_reports:
         ap.error("--reclassify-theta already refreshes the reports")
     if set(args.reclassify_theta or ()) & {'knotpy', 'fast'} and not _topoly_has_planarity_fix():
@@ -376,6 +408,8 @@ def main():
                 except Exception as e:
                     failures.append(f"{pdbid} {source} report refresh: {e}")
         elif selected:
+            if args.rerun_theta:
+                selected = [pdbid for pdbid in selected if rerun_theta(pdbid, source, failures)]
             try:
                 run(selected, args.methods, not args.no_subgraphs, args.jobs, source,
                     theta_subgraphs=args.theta_subgraphs)

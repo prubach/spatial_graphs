@@ -48,6 +48,7 @@ MAX_THETA_CANDIDATES = 20000
 MAX_THETA_CYCLES = 20000
 THETA_SEARCH_SECONDS = 14400
 CHECKPOINT_SECONDS = 60
+TIME_LIMIT_WARNING = "Theta search incomplete: time limit reached"
 
 
 class KnottedThetaResults(list):
@@ -236,6 +237,30 @@ def _knotted_search_setup(graph, result_limit=MAX_KNOTTED_THETAS, candidate_limi
     edges_key = [[idx[u], idx[v]] for u, v in ordered.edges()]
     path = _knotted_results_cache_path(labels, edges_key, result_limit, candidate_limit, cycle_limit)
     return ordered, nodes_ord, idx, path
+
+
+def discard_time_limited_search(graph):
+    """Delete the cached default knotted theta search of `graph` if it stopped at the time limit, so the next
+    search starts again from the beginning with the current THETA_SEARCH_SECONDS. (The cache key does not
+    include the time limit, so the old, incomplete result would otherwise be reused.) A checkpoint of an
+    interrupted, unfinished search is kept: resuming it already uses the current time limit.
+    Returns (candidates examined, results) of the deleted search, or None if nothing was deleted."""
+    import graph_algorithms as ga
+    setup = _knotted_search_setup(graph)
+    if setup is None:
+        return None
+    _ordered, nodes, _idx, path = setup
+    results = _load_knotted_results(path, graph, nodes, limit=0)  # also migrates a legacy JSON file
+    if results is None or not any(w.startswith(TIME_LIMIT_WARNING) for w in results.warnings):
+        return None
+    search_hash = _search_hash_from_path(path)
+    db = ga._theta_db()
+    db.execute("DELETE FROM theta_results WHERE search_hash=?", (search_hash,))
+    db.execute("DELETE FROM theta_search_meta WHERE search_hash=?", (search_hash,))
+    db.commit()
+    if os.path.exists(path):
+        os.remove(path)
+    return results.examined, results.total
 
 
 def knotted_thetas_search_key(graph):
