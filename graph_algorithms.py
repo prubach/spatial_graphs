@@ -1226,10 +1226,11 @@ def _theta_db_read(key):
     except Exception:
         return None
 
-def _theta_db_write(key, data):
+def _theta_db_write(key, data, replace=False):
+    """Store a theta cache entry; an existing entry is kept unless replace (e.g. a recomputed classification)."""
     import json as _j
     try:
-        _theta_db().execute("INSERT OR IGNORE INTO theta_cache (key, value) VALUES (?, ?)",
+        _theta_db().execute(f"INSERT OR {'REPLACE' if replace else 'IGNORE'} INTO theta_cache (key, value) VALUES (?, ?)",
                             (key, _j.dumps(data, separators=(',', ':'), allow_nan=False)))
         _theta_db().commit()
     except Exception as e:

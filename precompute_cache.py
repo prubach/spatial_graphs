@@ -19,10 +19,17 @@ the number of subgraphs of each, followed by tables of the sums per category.
 Usage: python precompute_cache.py [PDBID[CHAIN] ...] [--source simplified|topoly|both] [--methods k33 k5 k5contracted theta ...] [--no-subgraphs] [-j JOBS]
        python precompute_cache.py --summary-report [--source ...]
        python precompute_cache.py --refresh-reports [PDBID[CHAIN] ...] [--source ...]
+       python precompute_cache.py --reclassify-theta knotpy fast [--suspect-only] [PDBID[CHAIN] ...] [--source ...]
 
 --refresh-reports recomputes nothing: it publishes the knotted theta results found in theta_cache.db into
 the reports (e.g. after copying theta_cache.db from the computer that ran the theta precomputation), then
 rebuilds every report PDF and the summary report.
+
+--reclassify-theta METHOD ... recomputes the given Yamada methods (topoly, knotpy, fast, yamada) for every
+cached knotted theta curve without repeating the search, then republishes the reports, PDFs and summary.
+Use it after installing a fixed topoly: knotpy and fast results of 0 / h0_1 cached with topoly 1.3.1 came
+from non-planar diagrams.  With --suspect-only only failed, Unknown, 0 or h-prefixed results are
+recomputed (much faster); suspect classification cache entries are dropped in both cases.
 """
 import argparse
 import os
@@ -36,6 +43,7 @@ from graph_algorithms import (
 )
 from graph_data import TopolyReduce, list_data_pdbids, load_graph_by_id, split_pdbid_chain
 from graph_visualization import get_node_positions_3d
+import theta_classification as tc
 from theta_classification import find_knotted_thetas, load_knotted_thetas_from_cache
 import structure_reports as reports
 import summary_report
@@ -242,6 +250,36 @@ def import_cached_thetas(pdbid, source):
     return len(found)
 
 
+def _topoly_has_planarity_fix():
+    try:
+        import topoly.yamada_fast as yf
+    except Exception:
+        return False
+    return hasattr(yf, '_repair_candidates')
+
+
+def reclassify_thetas(selected, source, methods, suspect_only, ex):
+    """Recompute cached theta classifications of `methods` per structure and republish the reports."""
+    failures = []
+    for pdbid in selected:
+        try:
+            graph, positions, params = _context(pdbid, source)
+            stats = tc.reclassify_cached_thetas(
+                graph, positions, methods, suspect_only=suspect_only,
+                classify_many=lambda items: list(ex.map(tc.classify_arcs, items, chunksize=50)))
+            if stats is None:
+                _log(f"{pdbid} {source}: no cached knotted theta search")
+                continue
+            _log(f"{pdbid} {source}: {stats['recomputed']} classifications recomputed for "
+                 f"{stats['thetas']} theta curves, {stats['changed']} changed")
+            import_cached_thetas(pdbid, source)
+            if reports.refresh_pdf(graph, positions, params):
+                _log(f"{pdbid} {source}: report PDF refreshed")
+        except Exception as e:
+            failures.append(f"{pdbid} {source} theta reclassification: {e}")
+    return failures
+
+
 def write_summary_report(sources):
     """General report over every available structure of `sources`, from their report metadata."""
     entries = []
@@ -272,6 +310,11 @@ def main():
                     help="regenerate the report PDFs and the summary report without recomputing analyses; with "
                          "theta among --methods (the default) the knotted theta results found in theta_cache.db "
                          "(e.g. copied from another computer) are first published into the reports")
+    ap.add_argument("--reclassify-theta", nargs="+", choices=tc.METHODS, metavar="METHOD",
+                    help="recompute these Yamada methods (" + ", ".join(tc.METHODS) + ") for all cached knotted "
+                         "theta curves, then refresh the reports and the summary")
+    ap.add_argument("--suspect-only", action="store_true",
+                    help="with --reclassify-theta: only recompute failed, Unknown, 0 or h-prefixed results")
     ap.add_argument("--summary-report", action="store_true",
                     help="only write the general report over all structures (from existing reports) and exit")
     ap.add_argument("--migrate-theta-cache", action="store_true",
@@ -286,6 +329,13 @@ def main():
         return
     if args.jobs < 1:
         ap.error("--jobs must be positive")
+    if args.suspect_only and not args.reclassify_theta:
+        ap.error("--suspect-only requires --reclassify-theta")
+    if args.reclassify_theta and args.refresh_reports:
+        ap.error("--reclassify-theta already refreshes the reports")
+    if set(args.reclassify_theta or ()) & {'knotpy', 'fast'} and not _topoly_has_planarity_fix():
+        sys.exit("The installed topoly lacks the Yamada planarity fix: knotpy/fast would reproduce the wrong "
+                 "results. Install topoly 1.3.2 or later first.")
     sources = ("simplified", "topoly") if args.source == "both" else (args.source,)
     if args.summary_report:
         write_summary_report(sources)
@@ -298,13 +348,20 @@ def main():
     if unknown:
         sys.exit(f"No {args.source} input for: {', '.join(unknown)}")
     failures = []
+    ex = None
+    if args.reclassify_theta:
+        n = tc.purge_suspect_classifications(args.reclassify_theta)
+        _log(f"Dropped {n} suspect cached theta classifications")
+        ex = ProcessPoolExecutor(max_workers=args.jobs)
     for source in sources:
         selected = ([pid for pid in ids if source == 'topoly' or pid in available[source]]
                     if ids else available[source])
         for pid in ids:
             if pid not in selected:
                 _log(f"{pid} {source}: no input available; skipping")
-        if args.refresh_reports:
+        if ex is not None:
+            failures += reclassify_thetas(selected, source, args.reclassify_theta, args.suspect_only, ex)
+        elif args.refresh_reports:
             for pdbid in selected:
                 try:
                     if 'theta' in args.methods:
@@ -324,6 +381,8 @@ def main():
                     theta_subgraphs=args.theta_subgraphs)
             except Exception as e:
                 failures.append(f"{source}: {e}")
+    if ex is not None:
+        ex.shutdown()
     try:
         write_summary_report(sources)
     except Exception as e:

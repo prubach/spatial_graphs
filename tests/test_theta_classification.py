@@ -218,6 +218,44 @@ class KnottedThetaSearchTest(unittest.TestCase):
             self.assertEqual(calls, [])
             self.assertEqual([t.graph['yamada_classification']['name'] for t in cached], ['T3_1'] * 4)
 
+    def test_needs_reclassification(self):
+        for c in (None, {}, {'error': 'x'}, {'raw': '0'}, {'raw': 'Unknown'}, {'raw': 'h0_1'}, {'raw': '-h3_1'}):
+            self.assertTrue(tc.needs_reclassification(c), c)
+        for c in ({'raw': 't0_1#+3_1'}, {'raw': '+t3_1'}, {'raw': 't0_1'}):
+            self.assertFalse(tc.needs_reclassification(c), c)
+
+    def test_reclassify_cached_thetas(self):
+        graph = self.graph()
+        def bad(theta, positions, method):
+            if method in ('knotpy', 'fast'):
+                return {'method': method, 'name': 'h0_1', 'raw': '0', 'chirality': None, 'polynomial': None}
+            if method == 'yamada':
+                return {'method': method, 'name': 'T3_1', 'raw': '+t3_1', 'chirality': None, 'polynomial': None}
+            return {'method': method, 'name': 'T0_1', 'raw': 't0_1', 'chirality': None, 'polynomial': None}
+        with patch.object(ga, '_isolated_homfly', return_value={'0_1': 1.0}), \
+             patch.object(tc, 'cached_theta_classification', side_effect=bad):
+            self.assertEqual(len(tc.find_knotted_thetas(graph, dual=True)), 4)
+        positions = {n: graph.nodes[n]['coords'] for n in graph}
+        calls = []
+        def classify(arcs, method):
+            calls.append(method)
+            return {'method': method, 'name': 'T3_1', 'raw': '+t3_1', 'chirality': None, 'polynomial': None}
+        with patch.object(tc, '_classify', side_effect=classify):
+            stats = tc.reclassify_cached_thetas(graph, positions, ['knotpy', 'fast', 'topoly'], suspect_only=True)
+        self.assertEqual(stats, {'thetas': 4, 'recomputed': 8, 'changed': 8})
+        self.assertEqual(sorted(set(calls)), ['fast', 'knotpy'])
+        cached = tc.load_knotted_thetas_from_cache(graph, limit=None)
+        for theta in cached:
+            self.assertEqual(theta.graph['knotpy_classification']['name'], 'T3_1')
+            self.assertEqual(theta.graph['fast_classification']['name'], 'T3_1')
+            self.assertEqual(theta.graph['theta_classification']['name'], 'T0_1')
+            self.assertEqual(theta.graph['knotted_yamada']['method'], 'knotpy')
+        # the corrected results are stored in the classification cache
+        rows = ga._theta_db().execute("SELECT value FROM theta_cache").fetchall()
+        self.assertEqual(sum('+t3_1' in v for v, in rows), 8)
+        self.assertEqual(tc.purge_suspect_classifications(['knotpy', 'fast']), 0)
+        self.assertIsNone(tc.reclassify_cached_thetas(nx.path_graph(3), {}, ['fast']))
+
     def test_limits_and_deadline_after_classification(self):
         graph = self.graph()
         with patch.object(ga, '_isolated_homfly', return_value={'0_1': 1.0}), \

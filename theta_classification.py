@@ -648,6 +648,95 @@ def _add_classification(theta, positions, method):
     return True
 
 
+def needs_reclassification(classification):
+    """Whether a stored classification is missing, failed, or one the knotpy/fast backends produced from a PD code
+    that was not a planar diagram (topoly before its vertex-orientation fix): a 0 polynomial, matched to a
+    handcuff label such as h0_1, which no theta curve can have."""
+    if not classification or classification.get('error'):
+        return True
+    raw = str(classification.get('raw') or '')
+    return raw in ('0', 'Unknown') or raw.lstrip('+-').startswith('h')
+
+
+def classify_arcs(item):
+    """(arcs, method) -> classification, or the error result _add_classification records. For process pools."""
+    arcs, method = item
+    try:
+        return _classify(arcs, method)
+    except Exception as e:
+        return {'method': method, 'name': None, 'chirality': None, 'polynomial': None, 'error': str(e)}
+
+
+def purge_suspect_classifications(methods):
+    """Delete the cached classifications of `methods` that needs_reclassification flags (also those of theta
+    candidates outside any published result), so they are recomputed when needed. Returns the number deleted."""
+    import graph_algorithms as ga
+    db = ga._theta_db()
+    stale = []
+    for key, value in db.execute("SELECT key, value FROM theta_cache"):
+        try:
+            data = json.loads(value)
+        except ValueError:
+            continue
+        if isinstance(data, dict) and data.get('method') in methods and needs_reclassification(data):
+            stale.append((key,))
+    db.executemany("DELETE FROM theta_cache WHERE key=?", stale)
+    db.commit()
+    return len(stale)
+
+
+def reclassify_cached_thetas(graph, positions, methods, suspect_only=False, classify_many=None):
+    """Recompute the `methods` classifications of the cached knotted theta search of `graph` (default limits) and
+    store them in place: in the search's results and in the per-geometry classification cache. With suspect_only
+    only results needs_reclassification flags are recomputed. classify_many maps a list of (arcs, method) to their
+    classifications (default: one by one, e.g. pass a process pool's map). Returns None if the search is not
+    cached, else counts: thetas, recomputed, changed."""
+    import graph_algorithms as ga
+    setup = _knotted_search_setup(graph)
+    if setup is None:
+        return None
+    _ordered, nodes, idx, path = setup
+    results = _load_knotted_results(path, graph, nodes, limit=None)
+    if results is None:
+        return None
+    todo = []
+    for theta in results:
+        arcs = None
+        for method in methods:
+            attr = CLASSIFICATION_ATTRS[method]
+            old = theta.graph.get(attr)
+            if method == 'topoly' and 'theta_classification_error' in theta.graph:
+                old = {'error': theta.graph['theta_classification_error']}
+            if suspect_only and not needs_reclassification(old):
+                continue
+            arcs = arcs or _topoly_arcs(theta, positions)
+            todo.append((theta, method, arcs, old))
+    new = list((classify_many or (lambda items: map(classify_arcs, items)))([(a, m) for _, m, a, _ in todo]))
+    changed = 0
+    for (theta, method, arcs, old), result in zip(todo, new):
+        attr = CLASSIFICATION_ATTRS[method]
+        if method == 'topoly' and result.get('error'):
+            theta.graph.pop(attr, None)
+            theta.graph['theta_classification_error'] = result['error']
+        else:
+            theta.graph[attr] = result
+            if method == 'topoly':
+                theta.graph.pop('theta_classification_error', None)
+            if not result.get('error'):
+                ga._theta_db_write(_theta_cache_key('classification', [method, arcs]), result, replace=True)
+        changed += (old or {}).get('raw') != result.get('raw') or bool(old and old.get('error')) != bool(result.get('error'))
+    # the curve's label comes from the first method with a nontrivial result, as in the search
+    for theta in results:
+        source = next((c for c in map(theta.graph.get, (CLASSIFICATION_ATTRS[m] for m in METHODS))
+                       if c and c.get('name') and c['name'] != 'T0_1'), None)
+        if source:
+            theta.graph['knotted_yamada'] = dict(source)
+        else:
+            theta.graph.pop('knotted_yamada', None)
+    _save_knotted_results(path, list(results), idx, list(results.warnings), results.examined)
+    return {'thetas': len(results), 'recomputed': len(todo), 'changed': changed}
+
+
 def _add_yamada_classification(theta, positions):
     """Attach the UIUC-ESDL Yamada result to `theta`; return True if it was added."""
     return _add_classification(theta, positions, 'yamada')
